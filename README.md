@@ -1,5 +1,148 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<p align="center">
+  <a href="examples/art"><img src="docs/heart.svg" alt="A beating heart beside the word atria, both made of blood vessels"></a>
+</p>
 
-# Atria
+Actors for [Blood](https://github.com/anomalyco/blood).
 
-Created in [T3 Code](https://t3.codes).
+An actor is a small thing with a name, some private state and a queue: a chat room, a player, a
+fridge full of O negative. It reads its queue one message at a time. Nobody else can touch its state,
+so there is nothing to lock.
+
+You can have a hundred thousand of them. A few worker tasks look after them, and each actor stays with
+the same worker.
+
+**This is early.** Blood is pre-alpha and atria is younger than Blood. Please don't run an actual
+blood bank on it.
+
+## A blood bank
+
+One fridge per blood type. You can put blood in, or ask for some.
+
+```blood
+pub linear enum FridgeMsg {
+    Donate { pints: u64 },
+    Take { pints: u64, reply: atria.Reply<bool> },
+}
+```
+
+The fridge keeps count, and says yes or no:
+
+```blood
+pub struct Fridge { pints: u64 }
+
+impl atria.Actor<str, FridgeMsg, atria.NoWork> for Fridge {
+    fn create(key: str, first: FridgeMsg) -> Option<Fridge> { .Some(Fridge { pints: 0 }) }
+
+    fn handle(mut me: Fridge, mut ctx: atria.Context<str, FridgeMsg, atria.NoWork>, move msg: FridgeMsg) {
+        match move msg {
+            .Donate { pints } => me.pints += pints,
+            .Take { pints, reply } => {
+                let enough = me.pints >= pints
+                if enough { me.pints -= pints }
+                let _ = reply.send(enough)
+            }
+        }
+    }
+
+    fn close(move me: Fridge) {}
+}
+```
+
+Then you talk to it by name. The O- fridge doesn't exist until the first message for it shows up.
+
+```blood
+bank.tell("O-", .Donate { pints: 3 })?
+bank.ask("O-", std.time.millis(100)) { move reply => FridgeMsg.Take { pints: 2, reply } }?
+```
+
+The whole program is [examples/bank](examples/bank/bank.blood). For something with timers, slow work
+and gossip, see the [chat rooms](examples/chat/chat.blood).
+
+## Install
+
+You need Blood 0.0.25.
+
+```sh
+blood pkg add https://github.com/dylbradley/atria --tag v0.1.0
+```
+
+## What the compiler won't let you do
+
+**Lose a question.** You can answer a `Reply`, refuse it, or keep it for later. You can't drop it.
+Delete the `reply.send` line above and the fridge stops compiling.
+
+**Fall asleep on the job.** A handler can't sleep, read the system clock, open a file or `ask` another
+actor. If it needs the time, `ctx.now()` has it. Slow work goes to a helper with `ctx.start`, and the
+result comes back as a message.
+
+## Did it happen or not?
+
+You asked for two pints and got an error. Sometimes it's safe to ask again. Sometimes you'll get four
+pints.
+
+| You get | A handler ran? | Ask again? |
+| --- | --- | --- |
+| `Full`, `Unavailable`, `Expired` | No, and it never will | Sure |
+| `Timeout` | Maybe | Careful, you could take the blood twice |
+| `Refused` | Yes, and it chose not to answer | Up to you |
+
+## Finding the bug that only happens on Fridays
+
+Ana is looking for a match in a game. She cancels, then searches again. The result of her *first* search
+turns up late and drops her into the wrong game. Good luck getting that to happen twice.
+
+`atria.explore` runs your real handlers in every order things could happen, up to a limit you set. If it
+finds a bug, it hands you the shortest way there:
+
+```text
+breaks after 4 steps:
+  1. Ana searches
+  2. Ana cancels
+  3. Ana searches again
+  4. job 1 finishes
+```
+
+The fix is one line, `ctx.cancel(search)`. Once it's in, the same test holds in every order.
+[Both versions are here.](explore_tests.blood)
+
+[Stateright](https://github.com/stateright/stateright) for Rust and
+[Lynx](https://dashbit.co/blog/model-checking-genservers-with-lynx) for Elixir did this first. You
+supply the messages and what the slow jobs return. The handlers are the ones you ship.
+
+## Where it hurts
+
+- **One crash takes everyone down.** An out-of-bounds index in one actor ends the program. Blood
+  [can't contain that yet](https://github.com/anomalyco/blood/issues/3113).
+- **Nothing is saved.** Restart, and every fridge is empty.
+- **A slow handler blocks its neighbours**, the other actors on the same worker. They share a mailbox
+  too, so one very popular actor can fill it.
+- **About 253 callers can wait at once**, because each one
+  [holds a thread](https://github.com/anomalyco/blood/issues/1881).
+- **Helpers must be cancelled, never joined.** `rooms.work` runs until you stop it. Join it and your
+  program waits forever.
+- **Closing time is abrupt.** When `run` ends, messages you already sent are handled. Timers, unfinished
+  jobs and late messages between actors may be refused.
+- **Raw channels are a loophole.** Blood doesn't track waiting on a `std.sync.Channel`, so a handler can
+  still block on one. Don't.
+- **`explore` checks your handlers only.** Full mailboxes and deadlines are outside it, and the number of
+  orders grows fast. Keep the stories short.
+
+## About that heart
+
+A Blood program drew it, and the letters too. Each of the 10,449 blood vessels is an actor. A vessel gets a patch of flesh to
+feed, grows toward it, splits the patch in two and messages two smaller vessels to deal with the
+rest. When the last one is done, out comes the whole drawing.
+
+```sh
+blood run --release art.main > heart.svg
+```
+
+It comes out the same every time, whatever order the workers ran in. The code is in
+[examples/art](examples/art).
+
+## Working on atria
+
+`tools/check.sh` runs everything, including a few handlers that must *not* compile. You need Clang 16
+or newer. No Clang? Point `ZIG` at a `zig` binary.
+
+Bugs and ideas go in [issues](https://github.com/dylbradley/atria/issues). [MIT](LICENSE) licensed.

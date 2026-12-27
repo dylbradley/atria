@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>atria: actors for Blood</title>
+<meta name="description" content="An actor library for the Blood programming language. Small things with private state, one message at a time, and a tool that finds the order that breaks them.">
+<meta name="theme-color" content="#090909">
+<link rel="canonical" href="https://atria.bloodpkgs.org/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="atria: actors for Blood">
+<meta property="og:description" content="Small things with private state, one message at a time, and a tool that finds the order that breaks them.">
+<meta property="og:url" content="https://atria.bloodpkgs.org/">
+<meta property="og:image" content="https://atria.bloodpkgs.org/card.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="A heart beside the word atria, both made of blood vessels">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="icon.svg">
+<link rel="preload" href="fonts/openmono-kinky-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#start">Skip to the text</a>
+<header>
+  <h1><img id="art" src="heart.svg" width="1280" height="560" alt="atria"></h1>
+  <button type="button" id="hold" hidden>hold still</button>
+  <div class="intro">
+    <p class="lead">Actors for <a href="https://blood-lang.org/">Blood</a>. Small things with a name, private state and a queue. One message at a time, no locks.</p>
+    <p class="dim"><span class="warn">Early.</span> Blood is pre-alpha and atria is younger than Blood. Please don't run an actual blood bank on it.</p>
+    <div class="install"><code id="cmd" tabindex="0">blood pkg add https://github.com/dylbradley/atria --tag v0.1.0</code><button type="button" id="copy">copy</button></div>
+    <nav aria-label="On this page">
+      <a href="#start">first actor</a><a href="#ask">asking</a><a href="#slow">slow work</a><a href="#explore">break it</a><a href="#limits">where it hurts</a><a href="https://github.com/dylbradley/atria">source</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+<section id="start">
+  <h2>Your first actor</h2>
+  <div>
+    <p>A blood bank, with one fridge per blood type. You can put blood in, or ask for some.</p>
+<pre tabindex="0"><code><span class="k">pub</span> <span class="k">linear</span> <span class="k">enum</span> <span class="t">FridgeMsg</span> {
+    <span class="t">Donate</span> { pints: u64 },
+    <span class="t">Take</span> { pints: u64, reply: atria.<span class="t">Reply</span>&lt;bool&gt; },
+}
+
+<span class="k">pub</span> <span class="k">struct</span> <span class="t">Fridge</span> { pints: u64 }
+
+<span class="k">impl</span> atria.<span class="t">Actor</span>&lt;str, <span class="t">FridgeMsg</span>, atria.<span class="t">NoWork</span>&gt; <span class="k">for</span> <span class="t">Fridge</span> {
+    <span class="k">fn</span> create(key: str, first: <span class="t">FridgeMsg</span>) -&gt; <span class="t">Option</span>&lt;<span class="t">Fridge</span>&gt; { .<span class="t">Some</span>(<span class="t">Fridge</span> { pints: <span class="n">0</span> }) }
+
+    <span class="k">fn</span> handle(<span class="k">mut</span> me: <span class="t">Fridge</span>, <span class="k">mut</span> ctx: atria.<span class="t">Context</span>&lt;str, <span class="t">FridgeMsg</span>, atria.<span class="t">NoWork</span>&gt;, <span class="k">move</span> msg: <span class="t">FridgeMsg</span>) {
+        <span class="k">match</span> <span class="k">move</span> msg {
+            .<span class="t">Donate</span> { pints } =&gt; me.pints += pints,
+            .<span class="t">Take</span> { pints, reply } =&gt; {
+                <span class="k">let</span> enough = me.pints &gt;= pints
+                <span class="k">if</span> enough { me.pints -= pints }
+                <span class="k">let</span> _ = reply.send(enough)
+            }
+        }
+    }
+
+    <span class="k">fn</span> close(<span class="k">move</span> me: <span class="t">Fridge</span>) {}
+}</code></pre>
+    <p><code>create</code> runs when a message arrives for a fridge that isn't there yet. Return <code>.None</code> and the message is refused. <code>handle</code> gets one message at a time. <code>close</code> is for letting go of anything the actor still holds.</p>
+    <p>A message also has to say what happens when no actor will take it. If somebody asked a question, tell them:</p>
+<pre tabindex="0"><code><span class="k">impl</span> atria.<span class="t">Message</span> <span class="k">for</span> <span class="t">FridgeMsg</span> {
+    <span class="k">fn</span> refuse(<span class="k">move</span> m: <span class="t">FridgeMsg</span>) {
+        <span class="k">match</span> <span class="k">move</span> m {
+            .<span class="t">Take</span> { pints: _, reply } =&gt; reply.refuse(),
+            .<span class="t">Donate</span> { pints: _ } =&gt; (),
+        }
+    }
+}</code></pre>
+    <p class="more"><a href="https://github.com/dylbradley/atria/blob/main/examples/bank/bank.blood">The whole program</a></p>
+  </div>
+</section>
+
+<section id="ask">
+  <h2>Telling and asking</h2>
+  <div>
+    <p><code>atria.run</code> starts the workers, lends you a handle, and stops everything when your block ends.</p>
+<pre tabindex="0"><code>atria.run&lt;<span class="t">Fridge</span>, str, <span class="t">FridgeMsg</span>, atria.<span class="t">NoWork</span>, <span class="t">Result</span>&lt;bool, atria.<span class="t">Error</span>&gt;&gt;(.{}) { bank =&gt;
+    <span class="k">try</span> {
+        bank.tell(<span class="s">&quot;O-&quot;</span>, .<span class="t">Donate</span> { pints: <span class="n">3</span> })?
+        bank.ask(<span class="s">&quot;O-&quot;</span>, std.time.millis(<span class="n">100</span>)) { <span class="k">move</span> reply =&gt; <span class="t">FridgeMsg</span>.<span class="t">Take</span> { pints: <span class="n">2</span>, reply } }?
+    }
+}</code></pre>
+    <p>A handler can answer a <code>Reply</code>, refuse it or keep it for later. If it just drops it, it doesn't compile. And when no answer comes, the error says whether you can safely ask again.</p>
+    <table>
+      <thead><tr><th>You get</th><th>A handler ran?</th><th>Ask again?</th></tr></thead>
+      <tbody>
+        <tr><td><code>Full</code> <code>Unavailable</code> <code>Expired</code></td><td data-q="ran? ">No, and it never will</td><td data-q="again? ">Sure</td></tr>
+        <tr><td><code>Timeout</code></td><td data-q="ran? ">Maybe</td><td data-q="again? ">Careful, you could take the blood twice</td></tr>
+        <tr><td><code>Refused</code></td><td data-q="ran? ">Yes, and it chose not to answer</td><td data-q="again? ">Up to you</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="slow">
+  <h2>Slow work and timers</h2>
+  <div>
+    <p>A handler can't sleep, read the system clock, open a file or ask another actor. The compiler refuses it. If it needs the time, <code>ctx.now()</code> has it.</p>
+    <p>Instead it asks for things, and they come back as messages. In a game, say:</p>
+<pre tabindex="0"><code><span class="c">// a message to another actor</span>
+<span class="k">let</span> told = <span class="k">try</span> ctx.tell(<span class="s">&quot;ben&quot;</span>, .<span class="t">Invite</span> { from: <span class="s">&quot;ana&quot;</span> })
+<span class="c">// a message to itself, half a second from now</span>
+<span class="k">let</span> timer = ctx.after(std.time.millis(<span class="n">500</span>), .<span class="t">GiveUp</span>)
+<span class="c">// slow work, done somewhere else</span>
+<span class="k">let</span> search = <span class="k">try</span> ctx.start(<span class="t">FindMatch</span> { player: <span class="s">&quot;ana&quot;</span> })
+<span class="c">// changed its mind</span>
+<span class="k">let</span> _ = ctx.cancel(timer)</code></pre>
+    <p><code>tell</code> and <code>start</code> fail with <code>Overloaded</code> when too much is already waiting, and the handler decides what to do about it. After <code>cancel</code> the message never arrives, even if the job had already finished.</p>
+    <p>You decide who does the slow work. Fork a helper inside <code>run</code>, and fork more to do more at once:</p>
+<pre tabindex="0"><code><span class="k">scope</span> {
+    <span class="k">let</span> helper = <span class="k">fork</span> { rooms.work() { <span class="k">move</span> t =&gt; translate(<span class="k">move</span> t) } }
+    <span class="c">// talk to your actors here</span>
+    std.tasks.<span class="t">Task</span>.cancel(<span class="k">move</span> helper)
+}</code></pre>
+    <p>Cancel the helper when you're done. It never finishes by itself, so joining it waits forever.</p>
+    <p class="more"><a href="https://github.com/dylbradley/atria/blob/main/examples/chat/chat.blood">Chat rooms with a slow translator</a></p>
+  </div>
+</section>
+
+<section id="explore">
+  <h2>Break it yourself</h2>
+  <div>
+    <p>Ana wants a match in a game. She searches, cancels, and searches again. Searches take a while. She must never end up in a match from a search she cancelled.</p>
+    <p>You choose what happens next. Can you break it?</p>
+    <div class="game" id="game">
+      <div class="modes" role="group" aria-label="Which handler">
+        <button type="button" data-mode="hasty" aria-pressed="true">just stops looking</button>
+        <button type="button" data-mode="careful" aria-pressed="false">cancels the search</button>
+      </div>
+      <div class="board">
+        <div>
+          <h3>What next?</h3>
+          <div id="choices" class="choices"></div>
+        </div>
+        <div>
+          <h3>So far</h3>
+          <ol id="story"></ol>
+          <p id="state" class="dim"></p>
+        </div>
+      </div>
+      <p id="verdict" role="status"></p>
+    </div>
+    <noscript><p>The game needs JavaScript. The answer: let the first search finish after Ana searches again.</p></noscript>
+    <p>That was one order. <code>atria.explore</code> tries the rest, on your real handlers and up to a limit you set, inside a normal test. If it finds a bug, it shows you the shortest way there:</p>
+<pre tabindex="0"><code>breaks after 4 steps:
+  1. Ana searches
+  2. Ana cancels
+  3. Ana searches again
+  4. job 1 finishes</code></pre>
+    <p class="more"><a href="https://github.com/dylbradley/atria/blob/main/explore_tests.blood">The test, with both handlers</a></p>
+    <p class="dim"><a href="https://github.com/stateright/stateright">Stateright</a> for Rust and <a href="https://dashbit.co/blog/model-checking-genservers-with-lynx">Lynx</a> for Elixir did this first. You supply the messages and what the slow jobs return. The handlers are the ones you ship.</p>
+  </div>
+</section>
+
+<section id="limits">
+  <h2>Where it hurts</h2>
+  <div>
+    <dl>
+      <dt>One crash takes everyone down.</dt><dd>An out-of-bounds index in one actor ends the program. Blood <a href="https://github.com/anomalyco/blood/issues/3113">can't contain that yet</a>.</dd>
+      <dt>Nothing is saved.</dt><dd>Restart, and every fridge is empty.</dd>
+      <dt>A slow handler blocks its neighbours.</dt><dd>Actors on the same worker share a thread and a mailbox.</dd>
+      <dt>About 253 callers can wait at once.</dt><dd>Each one <a href="https://github.com/anomalyco/blood/issues/1881">holds a thread</a>.</dd>
+      <dt>Closing time is abrupt.</dt><dd>When <code>run</code> ends, messages you already sent are handled. Timers, unfinished jobs and late messages between actors may be refused.</dd>
+      <dt>Raw channels are a loophole.</dt><dd>A handler can still block on a <code>std.sync.Channel</code>. Don't.</dd>
+      <dt><code>explore</code> checks handlers only.</dt><dd>Full mailboxes and deadlines are outside it, and the number of orders grows fast.</dd>
+    </dl>
+  </div>
+</section>
+
+<section id="heart">
+  <h2>The heart up there</h2>
+  <div>
+    <p>A Blood program drew it, and the letters too. Each of the 10,449 blood vessels is an actor. A vessel gets a patch of flesh to feed, grows toward it, splits the patch in two and messages two smaller vessels to deal with the rest.</p>
+    <p class="more"><a href="https://github.com/dylbradley/atria/tree/main/examples/art">Grow your own</a></p>
+  </div>
+</section>
+</main>
+
+<footer><p>atria is <a href="https://github.com/dylbradley/atria/blob/main/LICENSE">MIT licensed</a>, by <a href="https://github.com/dylbradley">Dylan Bradley</a>. Set in <a href="fonts/OpenMono-OFL.txt">OpenMono</a>.</p></footer>
+<script src="game.js"></script>
+</body>
+</html>

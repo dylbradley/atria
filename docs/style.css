@@ -1,0 +1,86 @@
+@font-face{font-family:OpenMono;src:url(fonts/openmono-kinky-400.woff2) format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:OpenMono;src:url(fonts/openmono-brand-700.woff2) format("woff2");font-weight:700;font-display:swap}
+
+:root{--ink:#e9e6e4;--dim:#98918f;--line:#2a2524;--panel:#131010;--red:#ec3a55;--fill:#d21f3c;color-scheme:dark}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
+body{margin:0;background:#090909;color:var(--ink);font:400 16px/1.65 OpenMono,ui-monospace,Menlo,Consolas,monospace}
+a{color:var(--red);text-underline-offset:.25em;text-decoration-thickness:1px}
+a:hover{color:#ff7186}
+:focus-visible{outline:2px solid var(--red);outline-offset:3px}
+.skip{position:absolute;left:-999px}
+.skip:focus{left:1rem;top:1rem;z-index:1;background:#090909;padding:.5rem}
+.dim{color:var(--dim)}
+.warn{color:var(--red)}
+
+header,main,footer{max-width:1160px;margin:0 auto;padding:0 40px}
+h1{margin:0 -40px;line-height:0}
+h1 img{width:100%;height:auto}
+.intro{max-width:760px;margin-top:8px}
+.lead{font-size:20px;line-height:1.55;margin:0 0 12px;text-wrap:pretty}
+.install{display:flex;align-items:center;margin:28px 0;background:var(--panel);border-left:3px solid var(--fill)}
+.install code{flex:1;min-width:0;padding:14px 18px;overflow-x:auto;white-space:nowrap}
+button{font:inherit;color:var(--ink);background:none;border:0;cursor:pointer}
+#hold:not([hidden]){display:block;position:relative;margin:-24px 0 0 auto;padding:4px 0;color:var(--dim);font-size:14px}
+#hold:hover{color:var(--ink)}
+@media (prefers-reduced-motion:reduce){#hold:not([hidden]){display:none}}
+#copy{align-self:stretch;padding:0 18px;color:var(--dim)}
+#copy:hover{color:var(--ink)}
+nav{display:flex;flex-wrap:wrap;gap:4px 26px}
+nav a{padding:6px 0}
+
+section{display:grid;grid-template-columns:220px minmax(0,1fr);gap:0 48px;margin-top:112px;scroll-margin-top:32px}
+h2{font-size:19px;line-height:1.35;font-weight:700;margin:0}
+section>div>:first-child{margin-top:0}
+section p{max-width:68ch;margin:0 0 18px;text-wrap:pretty}
+code{font:inherit}
+p code,dd code,dt code{color:#fff;background:#1c1716;padding:.1em .35em}
+pre{margin:0 0 24px;padding:18px 20px;background:var(--panel);overflow-x:auto;font-size:14px;line-height:1.65}
+pre .k{color:var(--red)}
+pre .t{color:#f2b8a8}
+pre .s,pre .n{color:#d9c08a}
+pre .c{color:#8b8380}
+
+table{border-collapse:collapse;width:100%;margin:0 0 24px;font-size:15px}
+th{text-align:left;font-weight:400;color:var(--dim)}
+th,td{padding:10px 24px 10px 0;border-bottom:1px solid var(--line);vertical-align:top}
+td code{color:var(--red);margin-right:.5em}
+
+.game{border:1px solid var(--line);margin:0 0 28px}
+.modes{display:flex;border-bottom:1px solid var(--line)}
+.modes button{padding:12px 18px;color:var(--dim)}
+.modes button[aria-pressed=true]{color:#fff;box-shadow:inset 0 -3px var(--fill)}
+.board{display:grid;grid-template-columns:1fr 1fr;gap:24px;padding:20px;min-height:268px}
+.game h3{font-size:14px;font-weight:400;color:var(--dim);margin:0 0 12px}
+.choices{display:flex;flex-direction:column;gap:10px;align-items:stretch}
+.choices button{padding:10px 14px;text-align:left;background:#1c1716}
+.choices button:hover{background:var(--fill);color:#fff}
+.game ol{margin:0 0 14px;padding-left:2ch;list-style-position:outside}
+.game li{padding-left:.5ch}
+.game li::marker{color:var(--dim)}
+.game li.bad{color:var(--red)}
+#state{margin:0;font-size:14px}
+#verdict{margin:0;max-width:none;padding:14px 20px;border-top:1px solid var(--line);min-height:55px}
+#verdict.broken{background:var(--fill);color:#fff}
+
+dl{margin:0}
+dt{color:#fff}
+dd{margin:2px 0 20px;color:#bdb5b2;max-width:68ch}
+footer{margin-top:112px;padding-bottom:56px;color:var(--dim)}
+
+@media (max-width:820px){
+  header,main,footer{padding:0 20px}
+  h1{margin:0 -20px}
+  .lead{font-size:18px}
+  section{display:block;margin-top:76px}
+  h2{margin-bottom:18px}
+  .board{grid-template-columns:1fr;min-height:0}
+  pre{font-size:13px;margin-left:-20px;margin-right:-20px}
+  thead{position:absolute;clip-path:inset(50%)}
+  tr,td{display:block}
+  tr{padding:12px 0;border-bottom:1px solid var(--line)}
+  td{padding:0;border:0}
+  td[data-q]::before{content:attr(data-q);color:var(--dim)}
+  .modes button{flex:1;padding:12px 10px}
+}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
