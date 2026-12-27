@@ -25,9 +25,9 @@ impl atria.Actor<str, FridgeMsg, atria.NoWork> for Fridge {
         match move msg {
             .Donate { pints } => me.pints += pints,
             .Take { pints, reply } => {
-                let enough = me.pints >= pints
-                if enough { me.pints -= pints }
-                let _ = reply.send(enough)
+                if me.pints < pints { let _ = reply.send(false) }
+                // `send` says whether anyone was still there to hear it.
+                else if reply.send(true) { me.pints -= pints }
             }
         }
     }

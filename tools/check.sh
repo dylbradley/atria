@@ -14,9 +14,9 @@ blood test
 python3 - <<'PY'
 import re, sys
 flat = lambda text: "\n".join(line.strip() for line in text.strip().splitlines())
-bank = flat(open("examples/bank/bank.blood").read())
+bank = "\n".join(flat(open("examples/bank/" + name).read()) for name in ("bank.blood", "bank_tests.blood"))
 for block in re.findall(r"```blood\n(.*?)```", open("README.md").read(), re.S):
-    if flat(block) not in bank: sys.exit("FAIL: a README block isn't in examples/bank/bank.blood:\n" + block)
+    if flat(block) not in bank: sys.exit("FAIL: a README block isn't in examples/bank:\n" + block)
 PY
 blood run --release chat.main
 blood run --release art.main | cmp - docs/heart.svg || { echo "FAIL: docs/heart.svg is out of date"; exit 1; }

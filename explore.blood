@@ -13,11 +13,74 @@ pub struct Limits {
     pub forget: bool = false,
 }
 
-/// One message from the outside world, and how to describe it in a story.
-pub linear struct Event<K, M> { priv key: K, priv msg: M, priv label: str }
+/// Something a client does, and how to say so in a story.
+pub linear struct Event<K, M> { priv what: What<K, M>, priv label: str }
 
-/// `label` finishes a numbered line, such as `"Ana cancels"`.
-pub fn Event.new<K, M: ?Discard>(move key: K, move msg: M, move label: str) -> Event<K, M> { Event { key, msg, label } }
+priv linear enum What<K, M> {
+    Tell { key: K, msg: M },
+    Ask { key: K, msg: M, hears: std.sync.Channel<str> },
+    Pause { ns: u64 },
+}
+
+/// Sends `msg` to the actor at `key`. `label` is the client's line in a story, such as
+/// `"Ana cancels"`.
+pub fn Event.tell<K, M: ?Discard>(move key: K, move label: str, move msg: M) -> Event<K, M> {
+    Event { what: What.Tell { key, msg }, label }
+}
+
+/// Asks the actor at `key` a question, as [[System.ask]] does. The caller may hear the answer, or stop
+/// waiting at any point before it. What it hears is in [[Scene.answers]].
+pub fn Event.ask<K, M: ?Discard, R: std.Portable>(move key: K, move label: str, make: |move Reply<R>| -> M from {}) -> Event<K, M> {
+    let hears = std.sync.Channel.new<str>(1)
+    let msg = make(Reply { to: Caller.Pretend { sink: hears.sink() } })
+    Event { what: What.Ask { key, msg, hears }, label }
+}
+
+/// Lets `delay` go by before this client's next event. Anything can happen meanwhile, except what is
+/// due later.
+pub fn Event.pause<K, M: ?Discard>(delay: std.time.Duration) -> Event<K, M> {
+    Event { what: What.Pause { ns: std.num.max(delay.ns, 0).to_u64() }, label: "" }
+}
+
+/// What a client heard back from an [[Event.ask]].
+@derive(Eq, Show)
+pub struct Answer {
+    pub client: u64,
+    /// Which of the client's events was the question, counting from 0.
+    pub step: u64,
+    /// The answer as text, or `.None` if the handler gave up on it.
+    pub said: Option<str>,
+}
+
+/// Everything there is to check after a step.
+@derive(Copy)
+pub struct Scene<K, A> {
+    priv slots: [Option<Slot<K, A>>],
+    priv stopped: [Slot<K, A>],
+    /// What callers have heard so far, in order.
+    pub answers: [Answer],
+}
+
+/// Whether `rule` is true of every actor, including one that stopped in this step.
+pub fn Scene.all<K, A: ?Discard>(s: Scene<K, A>, rule: |K, A| -> bool) -> bool {
+    for slot in s.slots { if slot is .Some(x) { if !rule(x.key, x.state) { return false } } }
+    for x in s.stopped { if !rule(x.key, x.state) { return false } }
+    true
+}
+
+/// How many living actors `which` is true of.
+pub fn Scene.count<K, A: ?Discard>(s: Scene<K, A>, which: |K, A| -> bool) -> u64 {
+    let n: u64 = 0
+    for slot in s.slots { if slot is .Some(x) { if which(x.key, x.state) { n += 1 } } }
+    n
+}
+
+/// How many times a caller heard `answer`, written as its `std.Show` text: `"true"`, or `"3"`.
+pub fn Scene.told<K, A: ?Discard>(s: Scene<K, A>, answer: str) -> u64 {
+    let n: u64 = 0
+    for a in s.answers { if a.said is .Some(said) { if said == answer { n += 1 } } }
+    n
+}
 
 /// What [[explore]] found.
 @derive(Eq, Show)
@@ -26,49 +89,64 @@ pub struct Report {
     pub orders: u64,
     /// Whether every order was followed to its end. If not, something may still go wrong.
     pub complete: bool,
+    /// Whether a handler read the time though the clock never moved, so what it does later on is
+    /// untested. An [[Event.pause]] moves it.
+    pub frozen: bool,
     /// The shortest story that breaks the rule, if there is one.
     pub story: Option<Vec<str>>,
 }
 
 /// Whether every order was tried and none broke the rule.
-pub fn Report.is_proved(r: Report) -> bool { r.complete && r.story.is_none() }
+pub fn Report.is_proved(r: Report) -> bool { r.complete && !r.frozen && r.story.is_none() }
 
 /// The finding in plain words.
 pub fn Report.to_str(r: Report) -> str {
     let .Some(story) = r.story else {
-        if r.complete { return "holds in every order (${r.orders} tried)" }
-        return "holds in the ${r.orders} orders tried, but some were cut short"
+        if !r.complete { return "holds in the ${r.orders} orders tried, but some were cut short" }
+        if r.frozen { return "holds in every order (${r.orders} tried), but a handler reads the time and the clock never moved: add an Event.pause" }
+        return "holds in every order (${r.orders} tried)"
     }
-    let out = "breaks after ${story.len()} steps:"
+    let out = if story.len() == 1 { "breaks after 1 step:" } else { "breaks after ${story.len()} steps:" }
     for i in 0..story.len() { out.push("\n  ${i + 1}. ${story[i]}") }
     out
 }
 
 /// Tries every order in which these things can happen, on the handlers you ship:
 ///
-/// - Each of `clients` sends its `script(client, step)` messages, from step 0 until `.None`.
+/// - Each of `clients` goes through its events, `script(client, step)`, from step 0 until `.None`.
+/// - A client that asked a question hears the answer, or stops waiting before it comes.
 /// - Actors' messages to each other arrive, in order between any two actors.
 /// - Jobs finish, with the result of `job`.
-/// - The next timer fires. When several actors' timers are due together, any may go first.
+/// - The next timer fires, or the next [[Event.pause]] ends. When several are due together, any may go
+///   first.
 ///
-/// After each step `holds` must be true of every actor. Steps take no time, so a timer that is due
-/// later never fires first, though a busy worker can be that late. Mailbox limits, deadlines and
-/// [[System]] itself aren't explored. The outbox has its default limit, and an order in which a
-/// handler hits it counts as cut short.
+/// `rule` must hold after each step. It sees the actors and what callers have heard.
+///
+/// The clock moves only when a timer fires or a pause ends, so a rule about time needs a script with a
+/// pause long enough to break it. Something due later never happens first, though a busy worker can be
+/// that late. Mailbox limits, a question that expires in line and [[System]] itself aren't explored. The
+/// outbox has its default limit, and an order in which a handler hits it counts as cut short. A handler
+/// that traps ends the test.
 pub fn explore<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Show, M: ?Discard + std.Storable + Message, J>(
-    limits: Limits, clients: u64, script: |u64, u64| -> Option<Event<K, M>> from {}, job: |move J| -> M from {}, holds: |K, A| -> bool,
+    limits: Limits, clients: u64, script: |u64, u64| -> Option<Event<K, M>> from {}, job: |move J| -> M from {}, rule: |Scene<K, A>| -> bool,
 ) -> Report {
     let orders: u64 = 0
+    let looked = false
+    let moved = false
     // Every order of length 1, then 2, and so on: the first failure is a shortest one.
     for depth in 1..=limits.steps {
         let path: Vec<Choice> = []
         let cut = false
         loop {
-            if orders == limits.orders { return Report { orders, complete: false, story: .None } }
+            if orders == limits.orders { return Report { orders, complete: false, frozen: false, story: .None } }
             orders += 1
             let world: World<K, A, M, J> = world_new(limits.forget)
-            for c in 0..clients { world.ready.push_linear(script(c, 0)) }
-            for _ in 0..clients { world.sent.push(0) }
+            for c in 0..clients {
+                world.ready.push_linear(.None)
+                world.due.push(0)
+                world.sent.push(0)
+                world_load(mut world, c, script(c, 0))
+            }
             let end = Ending.Finished
             let step: u64 = 0
             while true {
@@ -80,10 +158,10 @@ pub fn explore<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash
                 }
                 if step == path.len() { path.push(Choice { taken: 0, of: options.len() }) }
                 match options[path[step].taken] {
-                    .Client { index } => {
+                    .Client { index, gone } => {
+                        world_act(mut world, index, gone)
                         world.sent[index] += 1
-                        let next = script(index, world.sent[index])
-                        world_send(mut world, index, move next)
+                        world_load(mut world, index, script(index, world.sent[index]))
                     }
                     .Wire { index } => world_carry(mut world, index),
                     .Job { index } => {
@@ -93,11 +171,13 @@ pub fn explore<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash
                     .Timer { pending } => world_ring(mut world, pending),
                     .Forget { slot } => world_forget(mut world, slot),
                 }
-                let fine = true
-                for slot in world.shard.slots.view_linear() {
-                    if slot is .Some(s) {
-                        if !holds(s.key, s.state) { fine = false }
-                    }
+                world_listen(mut world)
+                let fine = rule(world_scene(world))
+                // An actor that stopped is checked once more without it, as closing it may refuse a caller.
+                if fine && world.shard.stopped.len() > 0 {
+                    world_bury(mut world)
+                    world_listen(mut world)
+                    fine = rule(world_scene(world))
                 }
                 if !fine {
                     end = .Broken
@@ -107,24 +187,26 @@ pub fn explore<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash
             }
             // With a larger outbox the handler would have gone on, so this order proves nothing.
             if end is .Finished && world.shard.ctx.overloaded { end = .Cut }
+            if world.shard.ctx.looked.load(.Relaxed) { looked = true }
+            if world.now > 0 { moved = true }
             let story = world_close(move world)
             match end {
-                .Broken => return Report { orders, complete: false, story: .Some(move story) },
+                .Broken => return Report { orders, complete: false, frozen: false, story: .Some(move story) },
                 .Cut => cut = true,
                 .Finished => (),
             }
             if !next_path(mut path) { break }
         }
-        if !cut { return Report { orders, complete: true, story: .None } }
+        if !cut { return Report { orders, complete: true, frozen: looked && !moved, story: .None } }
     }
-    Report { orders, complete: false, story: .None }
+    Report { orders, complete: false, frozen: false, story: .None }
 }
 
 @derive(Copy) priv struct Choice { taken: u64, of: u64 }
 
 @derive(Copy) priv enum Ending { Finished, Cut, Broken }
 
-@derive(Copy) priv enum Step { Client { index: u64 }, Wire { index: u64 }, Job { index: u64 }, Timer { pending: Pending }, Forget { slot: u64 } }
+@derive(Copy) priv enum Step { Client { index: u64, gone: bool }, Wire { index: u64 }, Job { index: u64 }, Timer { pending: Pending }, Forget { slot: u64 } }
 
 /// Moves to the next untried order. Returns `false` when there is none.
 priv fn next_path(mut path: Vec<Choice>) -> bool {
@@ -138,23 +220,64 @@ priv fn next_path(mut path: Vec<Choice>) -> bool {
     }
 }
 
+/// A question whose caller is still waiting. `line` is where the story asks it.
+priv linear struct Question { client: u64, step: u64, line: u64, hears: std.sync.Channel<str> }
+
 /// One shard, and everything that is under way around it.
 priv linear struct World<K, A, M, J> {
     shard: Shard<K, A, M, J>,
     now: u64,
     forget: bool,
+    /// Each client's next event, when it is due if it is a pause, and how many came before it.
     ready: Vec<Option<Event<K, M>>>,
+    due: Vec<u64>,
     sent: Vec<u64>,
+    asked: Vec<Question>,
+    answers: Vec<Answer>,
     wires: Vec<Outgoing<K, M>>,
     running: Vec<Started<J>>,
     story: Vec<str>,
 }
 
 priv fn world_new<K, A: ?Discard, M: ?Discard + std.Storable, J>(forget: bool) -> World<K, A, M, J> {
+    let shard: Shard<K, A, M, J> = shard_new(Config { idle: std.time.Duration { ns: 0 } }, 0)
+    shard.keep = true
     World {
-        shard: shard_new(Config { idle: std.time.Duration { ns: 0 } }, 0), now: 0, forget,
-        ready: Vec.new_linear(), sent: [], wires: Vec.new_linear(), running: [], story: [],
+        shard, now: 0, forget, ready: Vec.new_linear(), due: [], sent: [], asked: Vec.new_linear(), answers: [],
+        wires: Vec.new_linear(), running: [], story: [],
     }
+}
+
+priv fn world_scene<K, A: ?Discard, M: ?Discard + std.Storable, J>(w: World<K, A, M, J>) -> Scene<K, A> {
+    Scene { slots: w.shard.slots.view_linear(), stopped: w.shard.stopped.view_linear(), answers: w.answers }
+}
+
+priv fn world_load<K: std.Storable, A: ?Discard, M: ?Discard + std.Storable + Message, J>(mut w: World<K, A, M, J>, index: u64, move next: Option<Event<K, M>>) {
+    if next is .Some(e) { if e.what is .Pause { ns } { w.due[index] = w.now + ns } }
+    let was = std.mem.replace(mut w.ready[index], move next)
+    match move was { .Some(e) => event_refuse(move e), .None => () }
+}
+
+priv fn event_refuse<K, M: ?Discard + Message>(move e: Event<K, M>) {
+    let Event { what, label: _ } = move e
+    match move what {
+        .Tell { key: _, msg } => Message.refuse(move msg),
+        .Ask { key: _, msg, hears } => {
+            Message.refuse(move msg)
+            std.sync.Channel.release(move hears)
+        }
+        .Pause { ns: _ } => (),
+    }
+}
+
+/// When the clock next moves: at a timer or the end of a pause.
+priv fn world_soon<K, A: ?Discard, M: ?Discard + std.Storable + Message, J>(mut w: World<K, A, M, J>) -> u64 {
+    let soon = shard_next_alarm(mut w.shard) ?? std.u64.MAX
+    let ready = w.ready.view_linear()
+    for i in 0..ready.len() {
+        if ready[i] is .Some(e) { if e.what is .Pause { ns: _ } { soon = std.num.min(soon, w.due[i]) } }
+    }
+    std.num.max(soon, w.now)
 }
 
 /// Everything that could happen next. Also collects what the last handler asked for.
@@ -170,8 +293,21 @@ priv fn world_options<K: std.Eq, A: ?Discard, M: ?Discard + std.Storable + Messa
         w.running.push(move j)
     }
     let steps: Vec<Step> = []
+    let soon = world_soon(mut w)
     let ready = w.ready.view_linear()
-    for i in 0..ready.len() { if ready[i].is_some() { steps.push(.Client { index: i }) } }
+    for i in 0..ready.len() {
+        let .Some(e) = ready[i] else { continue }
+        match e.what {
+            .Tell { .. } => steps.push(.Client { index: i, gone: false }),
+            .Ask { .. } => {
+                steps.push(.Client { index: i, gone: false })
+                // A caller can stop waiting at any point, but only `send` can tell. So deciding it now
+                // covers every later moment.
+                steps.push(.Client { index: i, gone: true })
+            }
+            .Pause { ns: _ } => if w.due[i] <= soon { steps.push(.Client { index: i, gone: false }) },
+        }
+    }
     let wires = w.wires.view_linear()
     for i in 0..wires.len() {
         let first = true
@@ -180,7 +316,7 @@ priv fn world_options<K: std.Eq, A: ?Discard, M: ?Discard + std.Storable + Messa
     }
     // Nobody hears about a cancelled job, so when it finishes doesn't matter.
     for i in 0..w.running.len() { if shard_wants(w.shard, w.running[i].pending) { steps.push(.Job { index: i }) } }
-    if shard_next_alarm(mut w.shard) is .Some(at) { add_timers(w.shard, at, mut steps) }
+    if shard_next_alarm(mut w.shard) is .Some(at) { if at <= soon { add_timers(w.shard, at, mut steps) } }
     if w.forget {
         for i in 0..w.shard.slots.len() {
             if w.shard.slots.view_linear()[i] is .Some(s) { if s.mine.len() == 0 { steps.push(.Forget { slot: i }) } }
@@ -206,12 +342,56 @@ priv fn add_timers<K, A: ?Discard, M: ?Discard + std.Storable, J>(s: Shard<K, A,
     }
 }
 
-priv fn world_send<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(mut w: World<K, A, M, J>, index: u64, move next: Option<Event<K, M>>) {
-    let sent = std.mem.replace(mut w.ready[index], move next)
-    let .Some(e) = move sent else { return }
-    let Event { key, msg, label } = move e
-    w.story.push(move label)
-    let _ = shard_deliver(mut w.shard, w.now, move key, move msg)
+/// Carries out a client's next event. If `gone`, it won't be there for the answer.
+priv fn world_act<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(mut w: World<K, A, M, J>, index: u64, gone: bool) {
+    let taken = std.mem.replace(mut w.ready[index], .None)
+    let .Some(e) = move taken else { return }
+    let Event { what, label } = move e
+    match move what {
+        .Tell { key, msg } => {
+            w.story.push(move label)
+            let _ = shard_deliver(mut w.shard, w.now, move key, move msg)
+        }
+        .Ask { key, msg, hears } => {
+            w.story.push(if gone { "$label, but stops waiting" } else { move label })
+            if gone { std.sync.Channel.close(hears) }
+            let _ = shard_deliver(mut w.shard, w.now, move key, move msg)
+            if gone { std.sync.Channel.release(move hears) } else {
+                w.asked.push_linear(Question { client: index, step: w.sent[index], line: w.story.len() - 1, hears })
+            }
+        }
+        .Pause { ns: _ } => {
+            w.now = std.num.max(w.due[index], w.now)
+            w.story.push("time passes, to ${w.now / 1_000_000} ms")
+        }
+    }
+}
+
+/// Hands callers the answers that have come in.
+priv fn world_listen<K, A: ?Discard, M: ?Discard + std.Storable, J>(mut w: World<K, A, M, J>) {
+    let i: u64 = 0
+    while i < w.asked.len() {
+        let got = w.asked.view_linear()[i].hears.try_recv()
+        if got is .Err(.Empty) {
+            i += 1
+            continue
+        }
+        let said: Option<str> = if move got is .Ok(text) { .Some(move text) } else { .None }
+        let taken = try w.asked.remove(i)
+        let .Ok(q) = move taken else { return }
+        let Question { client, step, line, hears } = move q
+        std.sync.Channel.release(move hears)
+        let last = w.story.len() - 1
+        let words = said ?? "refused"
+        w.story[last].push(if line == last { " -> $words" } else { " (step ${line + 1} -> $words)" })
+        w.answers.push(Answer { client, step, said })
+    }
+}
+
+/// Closes the actors that stopped, now that they have been checked.
+priv fn world_bury<K: std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable, J>(mut w: World<K, A, M, J>) {
+    let gone = std.mem.replace(mut w.shard.stopped, Vec.new_linear())
+    Vec.drain_with(move gone) { move slot => slot_close<K, A, M, J>(move slot) }
 }
 
 priv fn world_carry<K: std.Eq + std.Hash + std.Clone + std.Storable + std.Show, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(mut w: World<K, A, M, J>, index: u64) {
@@ -244,17 +424,13 @@ priv fn world_forget<K: std.Eq + std.Hash + std.Storable + std.Show, A: ?Discard
 }
 
 priv fn world_close<K, A: ?Discard + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(move w: World<K, A, M, J>) -> Vec<str> {
-    let World { shard, ready, wires, story, .. } = move w
+    let World { shard, ready, asked, wires, story, .. } = move w
     let _ = shard_close(move shard)
     Vec.drain_with(move wires) { move o => outgoing_refuse(move o) }
-    Vec.drain_with(move ready) { move r =>
-        match move r {
-            .Some(e) => {
-                let Event { key: _, msg, label: _ } = move e
-                Message.refuse(move msg)
-            }
-            .None => (),
-        }
+    Vec.drain_with(move ready) { move r => match move r { .Some(e) => event_refuse(move e), .None => () } }
+    Vec.drain_with(move asked) { move q =>
+        let Question { hears, .. } = move q
+        std.sync.Channel.release(move hears)
     }
     story
 }

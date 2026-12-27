@@ -28,9 +28,16 @@ pub trait Actor<K, M: ?Discard, J> {
     fn close(move me: Self)
 }
 
-/// The slow work of an actor that has none.
+/// The slow work of an actor that has none. Nothing makes one.
 @derive(Copy, Eq, Show)
-pub struct NoWork { priv unit: bool = false }
+pub struct NoWork { priv never: bool }
+
+/// The `job` to give [[explore]] when there is no slow work.
+pub fn no_work<M: ?Discard>(move w: NoWork) -> M {
+    // Nothing can call this, as there is no `NoWork` to call it with. Blood has no type for that.
+    assert false
+    no_work(move w)
+}
 
 /// Why a message wasn't answered. All but `Timeout` and `Refused` promise that no handler ran, so
 /// sending again is safe.

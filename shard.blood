@@ -23,13 +23,16 @@ priv linear struct Shard<K, A, M, J> {
     next_life: u64,
     idle_ns: u64,
     idle: std.BinaryHeap<IdleCheck>,
+    /// For [[explore]], which checks actors that stopped too: keeps them here instead of closing them.
+    keep: bool,
+    stopped: Vec<Slot<K, A>>,
     ctx: Context<K, M, J>,
 }
 
 priv fn shard_new<K, A: ?Discard, M: ?Discard + std.Storable, J>(config: Config, worker: u64) -> Shard<K, A, M, J> {
     Shard {
         index: Map.new(), slots: Vec.new_linear(), free: [], next_life: 1,
-        idle_ns: std.num.max(config.idle.ns, 0).to_u64(), idle: std.BinaryHeap.new(),
+        idle_ns: std.num.max(config.idle.ns, 0).to_u64(), idle: std.BinaryHeap.new(), keep: false, stopped: Vec.new_linear(),
         ctx: context_new(config.outbox, worker),
     }
 }
@@ -86,7 +89,7 @@ priv fn shard_handle<K: std.Eq + std.Hash + std.Storable, A: ?Discard + std.Stor
         }
         let _ = s.index.remove(slot.key)
         s.free.push(at)
-        slot_close<K, A, M, J>(move slot)
+        if s.keep { s.stopped.push_linear(move slot) } else { slot_close<K, A, M, J>(move slot) }
         return
     }
     slot.mine = move mine
@@ -200,9 +203,10 @@ priv fn shard_evict<K: std.Eq + std.Hash + std.Storable, A: ?Discard + std.Stora
 
 /// Drops every actor and refuses everything still waiting. Returns how many actors there were.
 priv fn shard_close<K, A: ?Discard + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(move s: Shard<K, A, M, J>) -> u64 {
-    let Shard { index, slots, ctx, .. } = move s
+    let Shard { index, slots, stopped, ctx, .. } = move s
     let Context { out, jobs, waiting, .. } = move ctx
     Vec.drain_with(move slots) { move o => match move o { .Some(slot) => slot_close<K, A, M, J>(move slot), .None => () } }
+    Vec.drain_with(move stopped) { move slot => slot_close<K, A, M, J>(move slot) }
     let (older, newer) = queue_into_parts(move out)
     Vec.drain_with(move older) { move o => outgoing_refuse(move o) }
     Vec.drain_with(move newer) { move o => outgoing_refuse(move o) }

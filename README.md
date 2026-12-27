@@ -25,7 +25,21 @@ pub linear enum FridgeMsg {
 }
 ```
 
-The fridge keeps count, and says yes or no:
+If no fridge will ever get to a message, whoever asked should still hear about it:
+
+```blood
+impl atria.Message for FridgeMsg {
+    // Called when no fridge will handle the message. Whoever asked still hears back.
+    fn refuse(move m: FridgeMsg) {
+        match move m {
+            .Take { pints: _, reply } => reply.refuse(),
+            .Donate { pints: _ } => (),
+        }
+    }
+}
+```
+
+The fridge keeps count, and says yes or no. The blood only leaves if someone is still there to take it.
 
 ```blood
 pub struct Fridge { pints: u64 }
@@ -37,9 +51,9 @@ impl atria.Actor<str, FridgeMsg, atria.NoWork> for Fridge {
         match move msg {
             .Donate { pints } => me.pints += pints,
             .Take { pints, reply } => {
-                let enough = me.pints >= pints
-                if enough { me.pints -= pints }
-                let _ = reply.send(enough)
+                if me.pints < pints { let _ = reply.send(false) }
+                // `send` says whether anyone was still there to hear it.
+                else if reply.send(true) { me.pints -= pints }
             }
         }
     }
@@ -63,7 +77,7 @@ and gossip, see the [chat rooms](examples/chat/chat.blood).
 You need Blood 0.0.25.
 
 ```sh
-blood pkg add https://github.com/dylbradley/atria --tag v0.1.1 --caps Clock --caps Scheduler
+blood pkg add https://github.com/dylbradley/atria --tag v0.2.0 --caps Clock --caps Scheduler
 ```
 
 Blood packages have to ask for what they touch. atria wants the clock, for deadlines and timers, and the
@@ -72,7 +86,7 @@ scheduler, for its workers. That's all it gets.
 ## What the compiler won't let you do
 
 **Lose a question.** You can answer a `Reply`, refuse it, or keep it for later. You can't drop it.
-Delete the `reply.send` line above and the fridge stops compiling.
+Take out `reply.send(false)` above and the fridge stops compiling.
 
 **Fall asleep on the job.** A handler can't sleep, read the system clock, open a file or `ask` another
 actor. If it needs the time, `ctx.now()` has it. Slow work goes to a helper with `ctx.start`, and the
@@ -80,13 +94,12 @@ result comes back as a message.
 
 ## Did it happen or not?
 
-You asked for two pints and got an error. Sometimes it's safe to ask again. Sometimes you'll get four
-pints.
+You sent something and got an error. Sometimes it's safe to send it again. Sometimes that does it twice.
 
 | You get | A handler ran? | Ask again? |
 | --- | --- | --- |
 | `Full`, `Unavailable`, `Expired` | No, and it never will | Sure |
-| `Timeout` | Maybe | Careful, you could take the blood twice |
+| `Timeout` | Maybe | Careful, it could happen twice |
 | `Refused` | Yes, and it chose not to answer | Up to you |
 
 ## Finding the bug that only happens on Fridays
@@ -108,6 +121,27 @@ breaks after 4 steps:
 The fix is one line, `ctx.cancel(search)`. Once it's in, the same test holds in every order.
 [Both versions are here.](explore_tests.blood)
 
+It listens to what your actors say, too. The fridge at the top of this page had a bug until version 0.2:
+
+```text
+breaks after 2 steps:
+  1. the donor gives 3 pints
+  2. Ana takes 2, but stops waiting
+```
+
+Ana had already left, and the fridge took out two pints for her anyway. Now it checks. Every pint has to
+be in the fridge or with someone who was told yes:
+
+```blood
+let report = atria.explore<Fridge, str, FridgeMsg, atria.NoWork>(.{}, 3, busy_morning, atria.no_work) { now =>
+    let handed_out = 2 * now.told("true")
+    now.all { _, fridge => fridge.pints + handed_out == 0 || fridge.pints + handed_out == 3 }
+}
+assert report.is_proved()
+```
+
+The rest of that test is [here](examples/bank/bank_tests.blood).
+
 [Stateright](https://github.com/stateright/stateright) for Rust and
 [Lynx](https://dashbit.co/blog/model-checking-genservers-with-lynx) for Elixir did this first. You
 supply the messages and what the slow jobs return. The handlers are the ones you ship.
@@ -128,8 +162,9 @@ supply the messages and what the slow jobs return. The handlers are the ones you
   jobs and late messages between actors may be refused.
 - **Raw channels are a loophole.** Blood doesn't track waiting on a `std.sync.Channel`, so a handler can
   still block on one. Don't.
-- **`explore` checks your handlers only.** Full mailboxes and deadlines are outside it, and the number of
-  orders grows fast. Keep the stories short.
+- **`explore` checks your handlers only**, and only what your script does. Full mailboxes are outside it.
+  Its clock moves when a timer fires or you add a pause, so a bug that needs an hour needs an hour's pause.
+  The number of orders grows fast. Keep the stories short.
 
 ## About that heart
 

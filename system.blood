@@ -125,7 +125,7 @@ pub fn System.ask<K: std.Hash + std.Portable, M: ?Discard + std.Portable + Messa
     let to = route(key, sys.inboxes.len())
     let answers = std.sync.Channel.new<R>(1)
     let fate = std.sync.Shared.new_atomic<u8>(QUEUED)
-    let question = Envelope.Ask { key, msg: make(Reply { sink: .Some(answers.sink()) }), fate: fate.share() }
+    let question = Envelope.Ask { key, msg: make(Reply { to: Caller.Waiting { sink: answers.sink() } }), fate: fate.share() }
     // `make` may have used up the time.
     let refused = if std.sys.Clock.now() > deadline {
         envelope_refuse(move question)
@@ -151,7 +151,7 @@ priv fn await_answer<R: std.Portable>(answers: std.sync.Channel<R>, fate: std.sy
             // cancelled, which `recv_timeout` reports as `Closed`.
             let (_, gave_up) = fate.with { f => f.compare_exchange(QUEUED, ABANDONED, .AcqRel, .Acquire) }
             if gave_up { return .Err(if why is .Timeout { Error.Expired } else { Error.Unavailable }) }
-            let verdict = last_look({ => answers.is_closed() }, { => answers.try_recv() })
+            let verdict = last_look({ => answers.is_closed() }, { => std.sync.Channel.close(answers) }, { => answers.try_recv() })
             match move verdict {
                 .Ok(v) => .Ok(move v),
                 .Err(e) => {
@@ -163,14 +163,19 @@ priv fn await_answer<R: std.Portable>(answers: std.sync.Channel<R>, fate: std.sy
     }
 }
 
-/// Decides how a question ended once its caller stops waiting. The handler may answer and hang up
-/// between the two looks, so `hung_up` goes first: an answer sent before a hang-up it saw is then
-/// sure to be there for `take`.
-priv fn last_look<R: std.Portable>(hung_up: || -> bool, take: || -> Result<R, std.sync.TryRecvError> from {}) -> Result<R, Error> {
+/// Decides how a question ended once its caller stops waiting. The handler may answer or hang up at
+/// any moment. So look for the hang-up, then `shut` the door, then `take`: an answer is either there
+/// to take, or its `send` finds the door shut and returns `false`.
+priv fn last_look<R: std.Portable>(hung_up: || -> bool, shut: || -> (), take: || -> Result<R, std.sync.TryRecvError> from {}) -> Result<R, Error> {
     let closed = hung_up()
-    let late = take()
-    if move late is .Ok(v) { return .Ok(move v) }
-    .Err(if closed { Error.Refused } else { Error.Timeout })
+    shut()
+    loop {
+        let late = take()
+        // `Empty` with the door shut means an answer is on its way in.
+        let nothing = late is .Err(.Closed)
+        if move late is .Ok(v) { return .Ok(move v) }
+        if nothing { return .Err(if closed { Error.Refused } else { Error.Timeout }) }
+    }
 }
 
 /// Puts `e` in `inbox`, retrying until `deadline`. Refuses it and says why on failure.

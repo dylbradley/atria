@@ -2,11 +2,11 @@
 /// and tells two smaller vessels to carry on.
 namespace art
 
-@derive(Copy)
+@derive(Copy, Show)
 pub struct Point { x: f64, y: f64 }
 
 /// One vessel, as a curve. `feeds` is how many points of flesh depend on it.
-@derive(Copy)
+@derive(Copy, Show)
 pub struct Vessel { key: u64, from: Point, bend: Point, to: Point, feeds: u64 }
 
 pub linear enum HeartMsg {

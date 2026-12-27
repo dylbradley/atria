@@ -1,0 +1,16 @@
+namespace bank
+
+/// A donor brings three pints. Ana and Ben each want two.
+fn busy_morning(client: u64, step: u64) -> Option<atria.Event<str, FridgeMsg>> {
+    if step > 0 { return .None }
+    if client == 0 { return .Some(atria.Event.tell("O-", "the donor gives 3 pints", FridgeMsg.Donate { pints: 3 })) }
+    .Some(atria.Event.ask("O-", if client == 1 { "Ana takes 2" } else { "Ben takes 2" }) { move reply => FridgeMsg.Take { pints: 2, reply } })
+}
+
+test "every pint is in the fridge or with someone who was told yes" {
+    let report = atria.explore<Fridge, str, FridgeMsg, atria.NoWork>(.{}, 3, busy_morning, atria.no_work) { now =>
+        let handed_out = 2 * now.told("true")
+        now.all { _, fridge => fridge.pints + handed_out == 0 || fridge.pints + handed_out == 3 }
+    }
+    assert report.is_proved()
+}

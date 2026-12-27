@@ -201,13 +201,13 @@ impl Actor<u64, BellMsg, NoWork> for Bell {
 /// One client sets both bells, always in the same order.
 fn set_bells(client: u64, step: u64) -> Option<Event<u64, BellMsg>> {
     if step > 1 { return .None }
-    .Some(Event.new(step + 1, BellMsg.Set, "bell ${step + 1} is set"))
+    .Some(Event.tell(step + 1, "bell ${step + 1} is set", BellMsg.Set))
 }
 
 test "explore lets either of two timers due together fire first" {
     // Bell 1 was set first, but it can still hear bell 2 before it rings.
-    let one = explore<Bell, u64, BellMsg, NoWork>(.{}, 1, set_bells, { move _n => BellMsg.Heard }) { k, b => k != 1 || b.heard == 0 }
-    let two = explore<Bell, u64, BellMsg, NoWork>(.{}, 1, set_bells, { move _n => BellMsg.Heard }) { k, b => k != 2 || b.heard == 0 }
+    let one = explore<Bell, u64, BellMsg, NoWork>(.{}, 1, set_bells, no_work) { s => s.all { k, b => k != 1 || b.heard == 0 } }
+    let two = explore<Bell, u64, BellMsg, NoWork>(.{}, 1, set_bells, no_work) { s => s.all { k, b => k != 2 || b.heard == 0 } }
     assert one.story.is_some()
     assert two.story.is_some()
 }
@@ -280,48 +280,62 @@ test "a deadline includes finding the worker" (seed: u64) {
 }
 
 // The handler answers and hangs up just as the caller stops waiting. Neither the simulated
-// scheduler nor real threads reliably land between the caller's two looks, so the test does it.
+// scheduler nor real threads reliably land between the caller's steps, so the test does it.
 
-/// Answers and hangs up, right after the caller's first look.
-fn arrive(answers: std.sync.Channel<u64>, looks: std.sync.Atomic<u64>) {
-    if looks.fetch_add(1, .AcqRel) > 0 { return }
-    let _ = answers.try_send(7)
-    std.sync.Channel.close(answers)
-}
-
-fn answered_between_looks() -> Result<u64, Error> {
+/// Has the answer arrive after `after` of the caller's three steps. Returns what `send` told the
+/// handler, and what the caller got.
+fn answer_after_steps(after: u64) -> (bool, Result<u64, Error>) {
     let answers = std.sync.Channel.new<u64>(1)
-    let looks = std.sync.Atomic.new<u64>(0)
+    let heard = std.sync.Atomic.new<bool>(false)
+    if after == 0 { arrive(answers, heard) }
     let got = last_look({ =>
         let closed = answers.is_closed()
-        arrive(answers, looks)
+        if after == 1 { arrive(answers, heard) }
         closed
     }, { =>
-        let late = answers.try_recv()
-        arrive(answers, looks)
-        late
-    })
+        std.sync.Channel.close(answers)
+        if after == 2 { arrive(answers, heard) }
+    }, { => answers.try_recv() })
     std.sync.Channel.release(move answers)
-    got
+    (heard.load(.Acquire), got)
 }
 
-test "an answer that arrives at the last moment is never called a refusal" {
-    // `Timeout` would be true too: it says the handler may have run.
-    let got = answered_between_looks()
-    assert got != .Err(.Refused)
-}
-
-test "a last look sees an answer that beat the hang-up, and a hang-up without one" {
-    let answers = std.sync.Channel.new<u64>(1)
-    let open = last_look({ => answers.is_closed() }, { => answers.try_recv() })
-    let _ = answers.try_send(7)
+/// Answers and hangs up.
+fn arrive(answers: std.sync.Channel<u64>, heard: std.sync.Atomic<bool>) {
+    let reply = Reply<u64> { to: Caller.Waiting { sink: answers.sink() } }
+    heard.store(reply.send(7), .Release)
     std.sync.Channel.close(answers)
-    let answered = last_look({ => answers.is_closed() }, { => answers.try_recv() })
-    let refused = last_look({ => answers.is_closed() }, { => answers.try_recv() })
+}
+
+test "`send` and the caller agree on whether the answer arrived, whenever it does" {
+    let before = answer_after_steps(0)
+    let between = answer_after_steps(1)
+    let too_late = answer_after_steps(2)
+    assert before == (true, .Ok(7))
+    assert between == (true, .Ok(7))
+    assert too_late == (false, .Err(.Timeout))
+}
+
+test "a caller that timed out can't be answered any more" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let answers = std.sync.Channel.new<u64>(1)
+        let fate = std.sync.Shared.new_atomic<u8>(TAKEN)
+        let reply = Reply<u64> { to: Caller.Waiting { sink: answers.sink() } }
+        let got = await_answer(answers, fate, 0)
+        let heard = reply.send(7)
+        std.sync.Channel.release(move answers)
+        std.sync.Shared.release_atomic(move fate)
+        assert got == .Err(.Timeout)
+        assert !heard
+    }
+}
+
+test "a hang-up without an answer is a refusal" {
+    let answers = std.sync.Channel.new<u64>(1)
+    std.sync.Channel.close(answers)
+    let got = last_look({ => answers.is_closed() }, { => std.sync.Channel.close(answers) }, { => answers.try_recv() })
     std.sync.Channel.release(move answers)
-    assert open == .Err(.Timeout)
-    assert answered == .Ok(7)
-    assert refused == .Err(.Refused)
+    assert got == .Err(.Refused)
 }
 
 test "a cancelled helper finishes its job and begins no other, even with room for results" (seed: u64) {
@@ -449,11 +463,11 @@ impl Actor<u64, BurstMsg, u64> for Burst {
 }
 
 fn burst(client: u64, step: u64) -> Option<Event<u64, BurstMsg>> {
-    if step == 0 { .Some(Event.new(1, BurstMsg.Begin, "a burst begins")) } else { .None }
+    if step == 0 { .Some(Event.tell(1, "a burst begins", BurstMsg.Begin)) } else { .None }
 }
 
 test "explore proves nothing about a handler it had to refuse" {
-    let r = explore<Burst, u64, BurstMsg, u64>(Limits { steps: 2 }, 1, burst, { move _n => BurstMsg.End }) { _, b => !b.ended }
+    let r = explore<Burst, u64, BurstMsg, u64>(Limits { steps: 2 }, 1, burst, { move _n => BurstMsg.End }) { s => s.all { _, b => !b.ended } }
     assert !r.is_proved()
 }
 

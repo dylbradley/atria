@@ -40,6 +40,8 @@ pub linear struct Context<K, M, J> {
     priv stopping: bool,
     /// Whether any request was ever turned down as [[Overloaded]].
     priv overloaded: bool,
+    /// Whether any handler ever read the time.
+    priv looked: std.sync.Atomic<bool>,
     /// The timers and jobs of the actor being handled.
     priv mine: Vec<Pending>,
     priv limit: u64,
@@ -55,14 +57,17 @@ pub linear struct Context<K, M, J> {
 
 priv fn context_new<K, M: ?Discard + std.Storable, J>(limit: u64, worker: u64) -> Context<K, M, J> {
     Context {
-        worker, now: 0, owner: Owner { slot: 0, life: 0 }, stopping: false, overloaded: false, mine: [], limit, held: 0, next_seq: 0,
+        worker, now: 0, owner: Owner { slot: 0, life: 0 }, stopping: false, overloaded: false, looked: std.sync.Atomic.new(false), mine: [], limit, held: 0, next_seq: 0,
         out: queue_new(), jobs: queue_new(), waiting: Vec.new_linear(), free: [],
         alarms: std.BinaryHeap.new(),
     }
 }
 
 /// The time this message is being handled, in nanoseconds from an arbitrary fixed point.
-pub fn Context.now<K, M: ?Discard + std.Storable, J>(ctx: Context<K, M, J>) -> u64 { ctx.now }
+pub fn Context.now<K, M: ?Discard + std.Storable, J>(ctx: Context<K, M, J>) -> u64 {
+    ctx.looked.store(true, .Relaxed)
+    ctx.now
+}
 
 /// Sends `msg` to the actor at `key`, which may be this one. Messages from one actor to another
 /// arrive in the order they were sent. A message past the limit is refused.

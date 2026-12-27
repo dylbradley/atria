@@ -28,7 +28,7 @@
   <div class="intro">
     <p class="lead">Actors for <a href="https://blood-lang.org/">Blood</a>. Small things with a name, private state and a queue. One message at a time, no locks.</p>
     <p class="dim"><span class="warn">Early.</span> Blood is pre-alpha and atria is younger than Blood. Please don't run an actual blood bank on it.</p>
-    <div class="install"><code id="cmd" tabindex="0">blood pkg add https://github.com/dylbradley/atria <span>--tag v0.1.1</span> <span>--caps Clock</span> <span>--caps Scheduler</span></code><button type="button" id="copy">copy</button></div>
+    <div class="install"><code id="cmd" tabindex="0">blood pkg add https://github.com/dylbradley/atria <span>--tag v0.2.0</span> <span>--caps Clock</span> <span>--caps Scheduler</span></code><button type="button" id="copy">copy</button></div>
     <p class="dim">It needs the clock for deadlines and timers, and the scheduler for its workers. That's all it gets.</p>
     <nav aria-label="On this page">
       <a href="#start">first actor</a><a href="#ask">asking</a><a href="#slow">slow work</a><a href="#explore">break it</a><a href="#limits">where it hurts</a><a href="https://github.com/dylbradley/atria">source</a>
@@ -55,9 +55,9 @@
         <span class="k">match</span> <span class="k">move</span> msg {
             .<span class="t">Donate</span> { pints } =&gt; me.pints += pints,
             .<span class="t">Take</span> { pints, reply } =&gt; {
-                <span class="k">let</span> enough = me.pints &gt;= pints
-                <span class="k">if</span> enough { me.pints -= pints }
-                <span class="k">let</span> _ = reply.send(enough)
+                <span class="k">if</span> me.pints &lt; pints { <span class="k">let</span> _ = reply.send(false) }
+                <span class="c">// `send` says whether anyone was still there to hear it.</span>
+                <span class="k">else</span> <span class="k">if</span> reply.send(true) { me.pints -= pints }
             }
         }
     }
@@ -93,7 +93,7 @@
       <thead><tr><th>You get</th><th>A handler ran?</th><th>Ask again?</th></tr></thead>
       <tbody>
         <tr><td><code>Full</code> <code>Unavailable</code> <code>Expired</code></td><td data-q="ran? ">No, and it never will</td><td data-q="again? ">Sure</td></tr>
-        <tr><td><code>Timeout</code></td><td data-q="ran? ">Maybe</td><td data-q="again? ">Careful, you could take the blood twice</td></tr>
+        <tr><td><code>Timeout</code></td><td data-q="ran? ">Maybe</td><td data-q="again? ">Careful, it could happen twice</td></tr>
         <tr><td><code>Refused</code></td><td data-q="ran? ">Yes, and it chose not to answer</td><td data-q="again? ">Up to you</td></tr>
       </tbody>
     </table>
@@ -156,6 +156,11 @@
   3. Ana searches again
   4. job 1 finishes</code></pre>
     <p class="more"><a href="https://github.com/dylbradley/atria/blob/main/explore_tests.blood">The test, with both handlers</a></p>
+    <p>It listens to what your actors say, too. The fridge at the top of this page had a bug until version 0.2. Ana had already left, and it took out two pints for her anyway:</p>
+<pre tabindex="0"><code>breaks after 2 steps:
+  1. the donor gives 3 pints
+  2. Ana takes 2, but stops waiting</code></pre>
+    <p class="more"><a href="https://github.com/dylbradley/atria/blob/main/examples/bank/bank_tests.blood">The fridge's test</a></p>
     <p class="dim"><a href="https://github.com/stateright/stateright">Stateright</a> for Rust and <a href="https://dashbit.co/blog/model-checking-genservers-with-lynx">Lynx</a> for Elixir did this first. You supply the messages and what the slow jobs return. The handlers are the ones you ship.</p>
   </div>
 </section>
@@ -170,7 +175,7 @@
       <dt>Only so many callers can wait at once.</dt><dd>Each one <a href="https://github.com/anomalyco/blood/issues/1881">holds a thread</a>. On most machines it's about 250. In a small container it can be far fewer.</dd>
       <dt>Closing time is abrupt.</dt><dd>When <code>run</code> ends, messages you already sent are handled. Timers, unfinished jobs and late messages between actors may be refused.</dd>
       <dt>Raw channels are a loophole.</dt><dd>A handler can still block on a <code>std.sync.Channel</code>. Don't.</dd>
-      <dt><code>explore</code> checks handlers only.</dt><dd>Full mailboxes and deadlines are outside it, and the number of orders grows fast.</dd>
+      <dt><code>explore</code> checks handlers only.</dt><dd>Full mailboxes are outside it. Its clock moves when a timer fires or you add a pause. The number of orders grows fast.</dd>
     </dl>
   </div>
 </section>
