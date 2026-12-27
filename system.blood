@@ -67,19 +67,21 @@ pub fn run<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + s
 /// ```blood
 /// let helper = fork { rooms.work() { move job => look_up(job) } }
 /// ```
-pub fn System.work<K: std.Portable, M: ?Discard + std.Portable + Message, J: std.Portable>(sys: System<K, M, J>, job: |move J| -> M) {
-    loop {
-        let got = try sys.jobs.recv()
-        let .Ok(next) = move got else { return }
-        let Assigned { worker, pending, job: given } = move next
-        // Waiting here is safe: a worker never waits for whoever runs its jobs.
-        match move sys.inboxes[worker].send(Envelope.Done { pending, msg: job(move given) }) {
-            .Ok(_) => (),
-            // Cancelled while the mailbox was full. This job is done and its actor should hear so,
-            // but don't begin another.
-            .Err(.Full { item }) | .Err(.Closed { item }) => {
-                send_late(sys.late[worker], move item)
-                return
+pub fn System.work<K: std.Portable, M: ?Discard + std.Portable + Message, J: std.Portable>(sys: System<K, M, J>, job: |move J| -> M) needs { std.tasks.Tasks } {
+    scope {
+        // Cancelling only wakes a task that is waiting, so look before each job too.
+        while !std.tasks.scope_token().is_cancelled() {
+            let got = try sys.jobs.recv()
+            let .Ok(next) = move got else { break }
+            let Assigned { worker, pending, job: given } = move next
+            // Waiting here is safe: a worker never waits for whoever runs its jobs.
+            match move sys.inboxes[worker].send(Envelope.Done { pending, msg: job(move given) }) {
+                .Ok(_) => (),
+                // Cancelled while the mailbox was full. This job is done and its actor should hear so.
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    send_late(sys.late[worker], move item)
+                    break
+                }
             }
         }
     }
@@ -104,6 +106,7 @@ pub fn System.tell<K: std.Hash + std.Portable, M: ?Discard + std.Portable + Mess
 }
 
 /// Sends `msg` to the actor at `key`, waiting up to `timeout` for room in its worker's mailbox.
+/// It always tries once, even if the time is already up.
 pub fn System.tell_within<K: std.Hash + std.Portable, M: ?Discard + std.Portable + Message, J>(sys: System<K, M, J>, move key: K, timeout: std.time.Duration, move msg: M) needs { std.sys.Clock } fails { Error } {
     let deadline = std.sys.Clock.now() + std.num.max(timeout.ns, 0).to_u64()
     let to = route(key, sys.inboxes.len())
@@ -225,16 +228,16 @@ priv fn own<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + 
     let stuck: Vec<Queue<Envelope<K, M>>> = Vec.new_linear()
     for _ in 0..inboxes.len() { stuck.push_linear(queue_new()) }
     loop {
-        let now = std.sys.Clock.now()
-        for _ in 0..BATCH { if !shard_fire(mut shard, now) { break } }
+        // Any handler may be slow, so each message gets the time it starts at.
+        for _ in 0..BATCH { if !shard_fire(mut shard, std.sys.Clock.now()) { break } }
         loop {
             let done = late[me].try_recv()
             let .Ok(e) = move done else { break }
-            accept(mut shard, now, move e)
+            accept(mut shard, std.sys.Clock.now(), move e)
         }
-        let next_idle = shard_evict(mut shard, now)
-        flush(mut shard, me, now, inboxes, jobs, mut stuck)
-        let nap = nap_ns(shard_next_alarm(mut shard), next_idle, now)
+        let next_idle = shard_evict(mut shard, std.sys.Clock.now())
+        flush(mut shard, me, inboxes, jobs, mut stuck)
+        let nap = nap_ns(shard_next_alarm(mut shard), next_idle, std.sys.Clock.now())
         if shard.ctx.held > 0 || queue_len(shard.ctx.jobs) > 0 { nap = std.num.min(nap, RETRY_NS) }
         if queue_len(shard.ctx.out) > 0 { nap = 0 }
         let first = inboxes[me].recv_timeout(nap)
@@ -244,7 +247,7 @@ priv fn own<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + 
             .Err(.Closed) => break,
         }
         for _ in 1..BATCH {
-            flush(mut shard, me, std.sys.Clock.now(), inboxes, jobs, mut stuck)
+            flush(mut shard, me, inboxes, jobs, mut stuck)
             let more = inboxes[me].try_recv()
             let .Ok(e) = move more else { break }
             accept(mut shard, std.sys.Clock.now(), move e)
@@ -283,8 +286,8 @@ priv fn accept<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash
 
 /// Sends on what handlers asked for. What doesn't fit stays queued, in order.
 priv fn flush<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable, M: ?Discard + std.Storable + std.Portable + Message, J: std.Portable>(
-    mut shard: Shard<K, A, M, J>, me: u64, now: u64, inboxes: [std.sync.Channel<Envelope<K, M>>], jobs: std.sync.Channel<Assigned<J>>, mut stuck: Vec<Queue<Envelope<K, M>>>,
-) {
+    mut shard: Shard<K, A, M, J>, me: u64, inboxes: [std.sync.Channel<Envelope<K, M>>], jobs: std.sync.Channel<Assigned<J>>, mut stuck: Vec<Queue<Envelope<K, M>>>,
+) needs { std.sys.Clock } {
     if shard.ctx.held > 0 {
         for to in 0..stuck.len() { unstick(mut shard.ctx.held, inboxes[to], mut stuck[to]) }
     }
@@ -294,7 +297,7 @@ priv fn flush<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash 
         let Outgoing { from: _, key, msg } = move o
         let to = route(key, stuck.len())
         if to == me {
-            let _ = shard_deliver(mut shard, now, move key, move msg)
+            let _ = shard_deliver(mut shard, std.sys.Clock.now(), move key, move msg)
             continue
         }
         queue_push(mut stuck[to], Envelope.Tell { key, msg })

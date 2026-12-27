@@ -38,6 +38,8 @@ pub linear struct Context<K, M, J> {
     priv now: u64,
     priv owner: Owner,
     priv stopping: bool,
+    /// Whether any request was ever turned down as [[Overloaded]].
+    priv overloaded: bool,
     /// The timers and jobs of the actor being handled.
     priv mine: Vec<Pending>,
     priv limit: u64,
@@ -53,7 +55,7 @@ pub linear struct Context<K, M, J> {
 
 priv fn context_new<K, M: ?Discard + std.Storable, J>(limit: u64, worker: u64) -> Context<K, M, J> {
     Context {
-        worker, now: 0, owner: Owner { slot: 0, life: 0 }, stopping: false, mine: [], limit, held: 0, next_seq: 0,
+        worker, now: 0, owner: Owner { slot: 0, life: 0 }, stopping: false, overloaded: false, mine: [], limit, held: 0, next_seq: 0,
         out: queue_new(), jobs: queue_new(), waiting: Vec.new_linear(), free: [],
         alarms: std.BinaryHeap.new(),
     }
@@ -67,6 +69,7 @@ pub fn Context.now<K, M: ?Discard + std.Storable, J>(ctx: Context<K, M, J>) -> u
 pub fn Context.tell<K, M: ?Discard + std.Storable + Message, J>(mut ctx: Context<K, M, J>, move key: K, move msg: M) fails { Overloaded } {
     if queue_len(ctx.out) + ctx.held >= ctx.limit {
         Message.refuse(move msg)
+        ctx.overloaded = true
         fail Overloaded { limit: ctx.limit }
     }
     queue_push(mut ctx.out, Outgoing { from: ctx.owner, key, msg })
@@ -85,7 +88,10 @@ pub fn Context.after<K, M: ?Discard + std.Storable + Message, J>(mut ctx: Contex
 /// a message. It is refused instead if the job was cancelled or this actor has stopped, even if a new
 /// actor has the same key by then.
 pub fn Context.start<K, M: ?Discard + std.Storable + Message, J>(mut ctx: Context<K, M, J>, move job: J) -> Pending fails { Overloaded } {
-    if queue_len(ctx.jobs) >= ctx.limit { fail Overloaded { limit: ctx.limit } }
+    if queue_len(ctx.jobs) >= ctx.limit {
+        ctx.overloaded = true
+        fail Overloaded { limit: ctx.limit }
+    }
     let pending = context_wait(mut ctx, 0, .None)
     queue_push(mut ctx.jobs, Started { pending, job })
     pending

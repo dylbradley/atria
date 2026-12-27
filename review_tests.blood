@@ -323,3 +323,164 @@ test "a last look sees an answer that beat the hang-up, and a hang-up without on
     assert answered == .Ok(7)
     assert refused == .Err(.Refused)
 }
+
+test "a cancelled helper finishes its job and begins no other, even with room for results" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let begun = run<Room, u64, RoomMsg, u64, (u64, u64)>(Config { workers: 1, mailbox: 8 }) { rooms =>
+            let jobs = std.sync.Atomic.new<u64>(0)
+            let before: u64 = 0
+            scope {
+                let helper = fork { rooms.work() { move ms =>
+                    let _ = jobs.fetch_add(1, .AcqRel)
+                    nap(ms)
+                } }
+                for i in 0..4 { let _ = try rooms.tell(i, .Lookup { ms: 10 }) }
+                wait(1)
+                before = jobs.load(.Acquire)
+                std.tasks.Task.cancel(move helper)
+            }
+            (before, jobs.load(.Acquire))
+        }
+        assert begun == (1, 1)
+    }
+}
+
+// Every handler sees the time it started, however long the messages before it took.
+
+linear enum LagMsg { Begin { reply: Reply<u64> }, Drag, Set { reply: Reply<u64> }, Ring, Rings { reply: Reply<u64> }, TwoTimers }
+
+impl Message for LagMsg {
+    fn refuse(move m: LagMsg) {
+        match move m {
+            .Begin { reply } => reply.refuse(),
+            .Set { reply } => reply.refuse(),
+            .Rings { reply } => reply.refuse(),
+            .Drag | .Ring | .TwoTimers => (),
+        }
+    }
+}
+
+@derive(Copy)
+struct Lag { rings: u64, at: u64 }
+
+impl Actor<u64, LagMsg, NoWork> for Lag {
+    fn create(key: u64, first: LagMsg) -> Option<Lag> { .Some(Lag { rings: 0, at: 0 }) }
+    fn handle(mut me: Lag, mut ctx: Context<u64, LagMsg, NoWork>, move msg: LagMsg) {
+        match move msg {
+            .Begin { reply } => {
+                ctx.tell(2, .Drag) ?? ()
+                ctx.tell(1, .Set { reply }) ?? ()
+            }
+            // Takes 10 ms, as a handler with a lot to do would.
+            .Drag => { let _ = std.Hash.hash(SlowKey { n: 1 }) },
+            .Set { reply } => {
+                let _ = ctx.after(std.time.millis(5), .Ring)
+                let _ = reply.send(ctx.now())
+            }
+            .Ring => {
+                me.rings += 1
+                me.at = ctx.now()
+            }
+            .Rings { reply } => { let _ = reply.send(if me.rings == 0 { 0 } else { me.at }) },
+            .TwoTimers => {
+                let _ = ctx.after(std.time.millis(1), .Drag)
+                let _ = ctx.after(std.time.millis(1), .Ring)
+            }
+        }
+    }
+    fn close(move me: Lag) {}
+}
+
+test "a timer set behind a slow message isn't early" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Lag, u64, LagMsg, NoWork, Result<(u64, u64), Error>>(Config { workers: 1 }) { all =>
+            try {
+                let start = std.sys.Clock.now()
+                let set = all.ask(1, std.time.millis(500)) { move reply => LagMsg.Begin { reply } }?
+                wait(1)
+                let rang = all.ask(1, std.time.millis(500)) { move reply => LagMsg.Rings { reply } }?
+                ((set - start) / 1_000_000, rang)
+            }
+        }
+        assert got? == (10, 0)
+    }
+}
+
+test "a timer that fires behind a slow one is told the time it fired" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Lag, u64, LagMsg, NoWork, Result<u64, Error>>(Config { workers: 1 }) { all =>
+            try {
+                let start = std.sys.Clock.now()
+                all.tell(1, .TwoTimers)?
+                wait(20)
+                (all.ask(1, std.time.millis(500)) { move reply => LagMsg.Rings { reply } }? - start) / 1_000_000
+            }
+        }
+        assert got? == 11
+    }
+}
+
+// `explore` says when a handler hit a limit.
+
+@derive(Copy)
+enum BurstMsg { Begin, End }
+
+impl Message for BurstMsg { fn refuse(move m: BurstMsg) {} }
+
+/// Starts one job too many for the default outbox, and only the last one matters.
+@derive(Copy)
+struct Burst { ended: bool }
+
+impl Actor<u64, BurstMsg, u64> for Burst {
+    fn create(key: u64, first: BurstMsg) -> Option<Burst> { .Some(Burst { ended: false }) }
+    fn handle(mut me: Burst, mut ctx: Context<u64, BurstMsg, u64>, move msg: BurstMsg) {
+        match move msg {
+            .Begin => {
+                for i in 0..1024 {
+                    let started = try ctx.start(i)
+                    if started is .Ok(p) { let _ = ctx.cancel(p) }
+                }
+                let _ = try ctx.start(1024)
+            }
+            .End => me.ended = true,
+        }
+    }
+    fn close(move me: Burst) {}
+}
+
+fn burst(client: u64, step: u64) -> Option<Event<u64, BurstMsg>> {
+    if step == 0 { .Some(Event.new(1, BurstMsg.Begin, "a burst begins")) } else { .None }
+}
+
+test "explore proves nothing about a handler it had to refuse" {
+    let r = explore<Burst, u64, BurstMsg, u64>(Limits { steps: 2 }, 1, burst, { move _n => BurstMsg.End }) { _, b => !b.ended }
+    assert !r.is_proved()
+}
+
+/// Never lets anyone in.
+@derive(Copy)
+struct Shut { n: u64 }
+
+impl Actor<u64, RoomMsg, NoWork> for Shut {
+    fn create(key: u64, first: RoomMsg) -> Option<Shut> { .None }
+    fn handle(mut me: Shut, mut ctx: Context<u64, RoomMsg, NoWork>, move msg: RoomMsg) { Message.refuse(move msg) }
+    fn close(move me: Shut) {}
+}
+
+test "a question no actor was made for never ran" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Shut, u64, RoomMsg, NoWork, Result<u64, Error>>(Config { workers: 1 }) { rooms =>
+            try rooms.ask(1, std.time.millis(5)) { move reply => RoomMsg.Count { reply } }
+        }
+        assert got == .Err(.Unavailable)
+    }
+}
+
+test "tell_within tries once even when its time is up" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Deaf, SlowKey, RoomMsg, NoWork, Result<(), Error>>(Config { workers: 1 }) { rooms =>
+            try rooms.tell_within(SlowKey { n: 1 }, std.time.millis(5), .Kick)
+        }
+        assert got.is_ok()
+    }
+}

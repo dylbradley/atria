@@ -24,7 +24,7 @@ pub fn Event.new<K, M: ?Discard>(move key: K, move msg: M, move label: str) -> E
 pub struct Report {
     /// Orders tried, counting an order again each time the search goes a step deeper.
     pub orders: u64,
-    /// Whether every order was followed to its end. If not, a longer story may still go wrong.
+    /// Whether every order was followed to its end. If not, something may still go wrong.
     pub complete: bool,
     /// The shortest story that breaks the rule, if there is one.
     pub story: Option<Vec<str>>,
@@ -53,7 +53,8 @@ pub fn Report.to_str(r: Report) -> str {
 ///
 /// After each step `holds` must be true of every actor. Steps take no time, so a timer that is due
 /// later never fires first, though a busy worker can be that late. Mailbox limits, deadlines and
-/// [[System]] itself aren't explored.
+/// [[System]] itself aren't explored. The outbox has its default limit, and an order in which a
+/// handler hits it counts as cut short.
 pub fn explore<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Show, M: ?Discard + std.Storable + Message, J>(
     limits: Limits, clients: u64, script: |u64, u64| -> Option<Event<K, M>> from {}, job: |move J| -> M from {}, holds: |K, A| -> bool,
 ) -> Report {
@@ -104,6 +105,8 @@ pub fn explore<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash
                 }
                 step += 1
             }
+            // With a larger outbox the handler would have gone on, so this order proves nothing.
+            if end is .Finished && world.shard.ctx.overloaded { end = .Cut }
             let story = world_close(move world)
             match end {
                 .Broken => return Report { orders, complete: false, story: .Some(move story) },
