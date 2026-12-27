@@ -271,3 +271,18 @@ test "a table answers the first player when the second arrives" (seed: u64) {
         assert got == (2, 1)
     }
 }
+
+/// Blood wants a forked [[run]] in a function of its own.
+fn lonely() -> u64 needs { std.tasks.Tasks, std.sys.Clock } {
+    run<Room, u64, RoomMsg, u64, u64>(.{}) { rooms => count(rooms, 1) ?? 7 }
+}
+
+test "a whole system can run in a task" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let counted = scope {
+            let task = fork { lonely() }
+            std.tasks.Task.join_ok(move task)
+        }
+        assert counted == 0
+    }
+}

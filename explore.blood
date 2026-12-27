@@ -132,7 +132,7 @@ pub fn Report.to_str(r: Report) -> str {
 ///
 /// `rule` must hold after each step. It sees the actors and what callers have heard.
 ///
-/// The clock moves only when a timer fires or a pause ends, so a rule about time needs a script with a
+/// The clock moves only when a timer fires, a pause ends or a client gives up just as one of those is due, so a rule about time needs a script with a
 /// pause long enough to break it. Something due later never happens first, though a busy worker can be
 /// that late. A message from a client is handled before that client's next event; for two that may cross,
 /// use two clients. An actor's message to itself may come after someone else's, as it can on a busy

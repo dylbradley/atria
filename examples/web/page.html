@@ -37,6 +37,7 @@ button:hover { background: var(--red) }
     <button>Send</button>
   </form>
   <p id="state" role="status">Open this page in two tabs. Nobody is as patient as a patient.</p>
+  <p id="trouble" role="status"></p>
 </main>
 <script>
 const $ = id => document.getElementById(id)
@@ -44,8 +45,9 @@ const $ = id => document.getElementById(id)
 const room = location.hash.slice(1).toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32) || 'lobby'
 const url = '/rooms/' + room
 let me = sessionStorage.name || ''
-let lines = []
-let loading = false, again = false
+// The room as last read, and what was heard live while reading it.
+let life = 0, lines = [], early = []
+let loading = false, again = false, retry = 0
 
 $('room').textContent = '#' + room
 addEventListener('hashchange', () => location.reload())
@@ -69,38 +71,44 @@ function show(people) {
   if (atEnd) list.scrollTop = list.scrollHeight
 }
 
-// Reads the whole room. Lines that came in live meanwhile are newer, so they go after it.
+// Reads the whole room. Whatever was published before the answer is in it.
 async function load() {
   if (loading) { again = true; return }
   loading = true
   try {
     do {
       again = false
-      lines = []
       const answer = await fetch(url)
       if (!answer.ok) throw new Error(await answer.text())
       const now = await answer.json()
-      const last = now.lines.length ? now.lines.at(-1).number : 0
-      lines = now.lines.concat(lines.filter(line => line.number > last))
+      life = now.life
+      lines = now.lines
       show(now.people)
     } while (again)
-    $('state').textContent = ''
+    $('trouble').textContent = ''
   } catch (e) {
-    $('state').textContent = 'The room did not answer. Trying again.'
-    setTimeout(load, 1000)
+    $('trouble').textContent = 'The room did not answer. Trying again.'
+    clearTimeout(retry)
+    retry = setTimeout(load, 1000)
   } finally {
     loading = false
   }
+  const news = early
+  early = []
+  news.forEach(hear)
 }
 
-function hear(line) {
+function hear(news) {
+  if (loading) { early.push(news); return }
   const last = lines.length ? lines.at(-1).number : 0
-  if (loading) { lines.push(line); return }
-  if (line.number <= last) return
-  lines.push(line)
+  // Something we have, or the last words of an earlier room with this name.
+  if (news.life < life || (news.life === life && news.line.number <= last)) return
+  // A new room, or a line went missing or fell behind. The room knows.
+  if (news.life > life || news.line.number > last + 1) { load(); return }
+  lines.push(news.line)
   show()
-  // A gap means a line went missing. The room talking means someone came or went.
-  if (line.number > last + 1 || !line.from) load()
+  // The room talking means someone came or went.
+  if (!news.line.from) load()
 }
 
 function enter() {
@@ -110,7 +118,7 @@ function enter() {
   live.onopen = load
   live.onmessage = event => hear(JSON.parse(event.data))
   live.onerror = () => {
-    $('state').textContent = 'Lost the room. Looking for it.'
+    $('trouble').textContent = 'Lost the room. Looking for it.'
     if (live.readyState === EventSource.CLOSED) setTimeout(enter, 2000)
   }
 }
@@ -124,24 +132,30 @@ $('join').onsubmit = event => {
   $('text').focus()
 }
 
+let sending = false
 $('say').onsubmit = async event => {
   event.preventDefault()
   const text = $('text').value.trim()
-  if (!text) return
+  if (!text || sending) return
+  sending = true
   try {
     const answer = await fetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name: me, text }),
     })
-    if (!answer.ok) throw new Error(await answer.text())
-    $('text').value = ''
-    $('state').textContent = ''
+    // Leave alone what was typed in the meantime.
+    if (answer.ok && $('text').value.trim() === text) $('text').value = ''
+    $('state').textContent = answer.ok ? '' : 'Not sent: ' + await answer.text()
   } catch (e) {
-    $('state').textContent = 'That was not sent. Try again.'
+    $('state').textContent = 'The server did not answer. That may or may not have been sent.'
+  } finally {
+    sending = false
   }
 }
 
 if (me) enter()
+// A line that never arrives leaves no gap if it was the last one, so look again now and then.
+setInterval(() => { if (me && !document.hidden) load() }, 30000)
 </script>
 </html>

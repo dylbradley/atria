@@ -37,6 +37,9 @@ pub struct System<K, M, J> {
 /// Stopping handles the messages `body` had already sent. Whatever else is still waiting may be
 /// refused: timers, jobs, and messages between actors, even ones accepted earlier. If actors start
 /// jobs, `body` must run [[System.work]].
+///
+/// `body` runs on the caller's thread and may use any of its services. In exchange, Blood refuses
+/// `fork { run(..) }`. Put the call in a function of its own and fork that.
 @inline
 pub fn run<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable, M: ?Discard + std.Storable + std.Portable + Message, J: std.Portable, R: std.Storable>(
     config: Config, body: |System<K, M, J>| -> R from {},

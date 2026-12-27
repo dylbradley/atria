@@ -162,12 +162,12 @@ Blood's [http](https://github.com/anomalyco/blood/tree/dev/pkg/http) package ans
 thread. Wait there and the whole site waits with you. With three requests in line that take a second each,
 the front page took 2.9 seconds. So the chat does its waiting elsewhere:
 
-- **Talking is a `tell`**, which doesn't wait.
+- **Coming and going is a `tell`**, which doesn't wait.
 - **Listening is a stream.** An open page costs a socket, not a thread.
-- **Reading a room is an `ask`**, which does wait, so its route is a `BodyPlan.Worker` and runs on a few
-  threads of its own. The same three slow requests, and the front page took 1 ms.
+- **Talking and reading are an `ask`**, which does wait, so their routes are a `BodyPlan.Worker` and run on
+  a few threads of their own. The same three slow requests, and the front page took 1 ms.
 
-A thousand open pages on a 4-core ARM server took 14 threads and 25 MB, the same 14 as with nobody there. A
+A thousand open pages on a 4-core ARM server took 15 threads and 25 MB, the same 15 as with nobody there. A
 message reached all 100 pages in its room in about 3 ms, not counting the internet.
 
 Then there's the reload button. The old page closes as the new one opens, and a simple chat tells everyone

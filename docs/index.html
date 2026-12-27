@@ -170,9 +170,9 @@
   <div>
     <p>Blood's <code>http</code> package answers everyone on one thread. Wait there and the whole site waits with you. The <a href="https://github.com/dylbradley/atria/blob/main/examples/web/web.blood">example chat</a> does its waiting elsewhere:</p>
     <dl>
-      <dt>Talking is a <code>tell</code>.</dt><dd>It doesn't wait.</dd>
-      <dt>Listening is a stream.</dt><dd>An open page costs a socket, not a thread. A thousand of them took 14 threads and 25 MB.</dd>
-      <dt>Reading a room is an <code>ask</code>.</dt><dd>That does wait, so it gets a few threads of its own. With three slow requests in line, the front page took 1 ms. On the shared thread it took 2.9 seconds.</dd>
+      <dt>Coming and going is a <code>tell</code>.</dt><dd>It doesn't wait.</dd>
+      <dt>Listening is a stream.</dt><dd>An open page costs a socket, not a thread. A thousand of them took 15 threads and 25 MB.</dd>
+      <dt>Talking and reading are an <code>ask</code>.</dt><dd>That does wait, so they get a few threads of their own. With three slow requests in line, the front page took 1 ms. On the shared thread it took 2.9 seconds.</dd>
     </dl>
     <p>Reload the page, and a simple chat tells everyone you left while you're sitting right there. Forget to handle that and <code>explore</code> has the story:</p>
 <pre tabindex="0"><code>breaks after 4 steps:

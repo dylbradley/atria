@@ -29,9 +29,14 @@ try:
     server.stderr.readline()
     room = f"http://127.0.0.1:{port}/rooms/lobby"
     page = urllib.request.urlopen(room + "/live?name=Ana", timeout=5)
+    try: urllib.request.urlopen(urllib.request.Request(room + "/live?name=Ghost", method="HEAD"), timeout=5); sys.exit("FAIL: web: HEAD opened a page")
+    except urllib.error.HTTPError as e:
+        if e.code != 405: sys.exit(f"FAIL: web: HEAD got {e.code}")
     said = json.dumps({"name": "Ana", "text": "anyone O-?"}).encode()
     urllib.request.urlopen(urllib.request.Request(room, said, {"content-type": "application/json"}), timeout=5)
-    heard = [json.loads(line[6:])["text"] for line in (page.readline() for _ in range(4)) if line.startswith(b"data: ")]
+    # Two senders carry the lines out, so they can overtake each other.
+    news = [json.loads(line[6:])["line"] for line in (page.readline() for _ in range(4)) if line.startswith(b"data: ")]
+    heard = [line["text"] for line in sorted(news, key=lambda line: line["number"])]
     read = json.load(urllib.request.urlopen(room, timeout=5))
     if heard != ["Ana came in", "anyone O-?"]: sys.exit(f"FAIL: web: the page heard {heard}")
     if read["people"] != ["Ana"] or len(read["lines"]) != 2: sys.exit(f"FAIL: web: the room says {read}")
