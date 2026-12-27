@@ -105,3 +105,23 @@ test "timers and jobs die with the program" {
     let all = explore<Jar, u64, JarMsg, u64>(Limits { saved: true, crash: true, steps: 10 }, 1, { _, n => cook_later(n) }, cooked) { s => s.all { _, jar => jar.beans < 3 } }
     assert (all.story ?? []).len() == 5
 }
+
+fn cook_twice(step: u64) -> Option<Event<u64, JarMsg>> {
+    match step {
+        0 => .Some(Event.tell(1, "Ana cooks 5", JarMsg.Cook { ms: 5 })),
+        1 => .Some(Event.tell(1, "Ana puts 100 in", JarMsg.Put { beans: 100 })),
+        2 => .Some(Event.tell(1, "Ana cooks 7", JarMsg.Cook { ms: 7 })),
+        3 => .Some(Event.ask(1, "Ana looks") { move reply => JarMsg.Look { reply } }),
+        _ => .None,
+    }
+}
+
+fn as_many(move ms: u64) -> JarMsg { .Put { beans: ms } }
+
+test "a job from before a crash isn't taken for one from after it" {
+    // Only what was cooked before the crash and never finished could make it 5: the 100 came later.
+    let r = explore<Jar, u64, JarMsg, u64>(Limits { saved: true, crash: true, steps: 10 }, 1, { _, n => cook_twice(n) }, as_many) { s => s.heard(0, 3) != .Some("5") }
+    assert r.complete && r.story.is_none()
+    let after = explore<Jar, u64, JarMsg, u64>(Limits { saved: true, crash: true, steps: 10 }, 1, { _, n => cook_twice(n) }, as_many) { s => s.heard(0, 3) != .Some("7") }
+    assert after.story.is_some()
+}

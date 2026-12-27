@@ -315,6 +315,49 @@ test "a smashed jar stays smashed, even if the store is down for a while" (seed:
     }
 }
 
+test "a new jar that has nothing to save still sees the old one erased, once" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let rig = rig_new(20, 0)
+        defer rig_release(move rig)
+        let got = shop<Result<u64, Error>>(rig, .{}) { jars =>
+            try {
+                let _ = jars.ask(1, std.time.millis(1000)) { move reply => JarMsg.PutSafely { beans: 9, reply } }?
+                rig.bad_saves.store(1, .Release)
+                jars.tell(1, .Smash)?
+                // Asked for while the old jar is being erased, which then fails.
+                jars.tell(1, .Save)?
+                wait(3_000)
+                // Nothing is left to erase.
+                for _ in 0..3 {
+                    jars.tell(1, .Save)?
+                    wait(100)
+                }
+                look(jars, 1)?
+            }
+        }
+        assert got? == 0
+        assert rig_kept(rig, "1") == .None
+        assert rig_log(rig) == ["load 1", "save 1", "erase 1 failed", "erase 1"]
+    }
+}
+
+test "messages from outside wait at the door while the lobby is full" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let rig = rig_new(1_000, 0)
+        defer rig_release(move rig)
+        let got = shop<Result<(u64, u64), Error>>(rig, Config { workers: 1, mailbox: 8 }) { jars =>
+            let taken: u64 = 0
+            for _ in 0..100 {
+                if (try jars.tell(1, .Put { beans: 1 })).is_ok() { taken += 1 }
+                wait(1)
+            }
+            try { (taken, look(jars, 1)?) }
+        }
+        // 8 in the lobby and 8 in the mailbox.
+        assert got? == (16, 16)
+    }
+}
+
 test "the last save is tried once, or for as long as there is time to finish" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         for saved in [false, true] {
@@ -328,6 +371,29 @@ test "the last save is tried once, or for as long as there is time to finish" (s
             assert rig_log(rig).len() == if saved { 4 } else { 2 }
             assert elapsed_ms(start) < 2_500
         }
+    }
+}
+
+test "threads: thousands of jars are forgotten together, come back, and are all saved at the end" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let rig = rig_new(0, 0)
+        defer rig_release(move rig)
+        let got = shop<Result<(u64, u64), Error>>(rig, Config { workers: 2, idle: std.time.millis(20) }) { jars =>
+            try {
+                for i in 0..3_000 { jars.tell_within(i, std.time.millis(20_000), .Put { beans: 1 })? }
+                let tries: u64 = 0
+                while jars.stats().actors > 0 && tries < 2_000 {
+                    wait(5)
+                    tries += 1
+                }
+                let asleep = jars.stats().actors
+                for i in 0..3_000 { jars.tell_within(i, std.time.millis(20_000), .Put { beans: 1 })? }
+                (asleep, jars.stats().dropped)
+            }
+        }
+        assert got? == (0, 0)
+        for i in 0..3_000 { assert rig_kept(rig, "$i") == .Some("2") }
+        assert rig.clashes.load(.Acquire) == 0
     }
 }
 

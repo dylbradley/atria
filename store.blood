@@ -37,9 +37,13 @@ priv enum Chore<K> { Load { key: K }, Save { key: K, text: str }, Erase { key: K
 priv enum Write { Save, Erase }
 
 /// A saved copy that is being changed. `owner` is the actor as it was at `version`, if it is a save, and
-/// `waiting` are the messages to deliver once it is safe. `kept` is whether there is a copy after it. `next` is what to do after that, and `then` its
-/// messages.
+/// `waiting` are the messages to deliver once it is safe. `kept` is whether there is a copy after it.
+/// `next` is what to do after that, and `then` its messages.
 priv struct Change { doing: Write, owner: Option<Owner>, version: u64, kept: bool, waiting: Vec<Pending>, next: Option<Write>, then: Vec<Pending> }
+
+/// Saves to have under way at once, per worker, not counting those that handlers ask for. Each holds its
+/// text in memory.
+priv const MOST_CHANGES: u64 = 256
 
 /// How long to wait before trying a failed save again.
 priv const AGAIN_NS: u64 = 1_000_000_000
@@ -142,11 +146,7 @@ priv fn shard_load<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard 
     true
 }
 
-/// Saves every actor that has changed since it was last saved.
-priv fn shard_save_all<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable, J>(mut s: Shard<K, A, M, J>) {
-    for key in shard_unsaved(s) { shard_change(mut s, key.clone(), .Save, []) }
-}
-
+/// The actors that handled something since they were last saved.
 priv fn shard_unsaved<K: std.Clone + std.Storable, A: ?Discard, M: ?Discard + std.Storable, J>(s: Shard<K, A, M, J>) -> Vec<K> {
     let keys: Vec<K> = []
     for slot in s.slots.view_linear() { if slot is .Some(x) { if x.clean != .Some(x.version) { keys.push(x.key.clone()) } } }

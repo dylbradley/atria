@@ -28,10 +28,10 @@
   <div class="intro">
     <p class="lead">Actors for <a href="https://blood-lang.org/">Blood</a>. Small things with a name, private state and a queue. One message at a time, no locks.</p>
     <p class="dim"><span class="warn">Early.</span> Blood is pre-alpha and atria is younger than Blood. Please don't run an actual blood bank on it.</p>
-    <div class="install"><code id="cmd" tabindex="0">blood pkg add https://github.com/dylbradley/atria <span>--tag v0.2.1</span> <span>--caps Clock</span> <span>--caps Scheduler</span></code><button type="button" id="copy">copy</button></div>
+    <div class="install"><code id="cmd" tabindex="0">blood pkg add https://github.com/dylbradley/atria <span>--tag v0.3.0</span> <span>--caps Clock</span> <span>--caps Scheduler</span></code><button type="button" id="copy">copy</button></div>
     <p class="dim">It needs the clock for deadlines and timers, and the scheduler for its workers. That's all it gets.</p>
     <nav aria-label="On this page">
-      <a href="#start">first actor</a><a href="#ask">asking</a><a href="#slow">slow work</a><a href="#explore">break it</a><a href="#web">on the web</a><a href="#limits">where it hurts</a><a href="https://github.com/dylbradley/atria">source</a>
+      <a href="#start">first actor</a><a href="#ask">asking</a><a href="#slow">slow work</a><a href="#keep">saving</a><a href="#explore">break it</a><a href="#web">on the web</a><a href="#limits">where it hurts</a><a href="https://github.com/dylbradley/atria">source</a>
     </nav>
   </div>
 </header>
@@ -82,7 +82,7 @@
   <h2>Telling and asking</h2>
   <div>
     <p><code>atria.run</code> starts the workers, lends you a handle, and stops everything when your block ends.</p>
-<pre tabindex="0"><code>atria.run&lt;<span class="t">Fridge</span>, str, <span class="t">FridgeMsg</span>, atria.<span class="t">NoWork</span>, <span class="t">Result</span>&lt;bool, atria.<span class="t">Error</span>&gt;&gt;(.{}) { bank =&gt;
+<pre tabindex="0"><code>atria.run&lt;<span class="t">Fridge</span>, str, <span class="t">FridgeMsg</span>, <span class="t">Result</span>&lt;bool, atria.<span class="t">Error</span>&gt;&gt;(.{}) { bank =&gt;
     <span class="k">try</span> {
         bank.tell(<span class="s">&quot;O-&quot;</span>, .<span class="t">Donate</span> { pints: <span class="n">3</span> })?
         bank.ask(<span class="s">&quot;O-&quot;</span>, std.time.millis(<span class="n">100</span>)) { <span class="k">move</span> reply =&gt; <span class="t">FridgeMsg</span>.<span class="t">Take</span> { pints: <span class="n">2</span>, reply } }?
@@ -114,14 +114,34 @@
 <span class="c">// changed its mind</span>
 <span class="k">let</span> _ = ctx.cancel(timer)</code></pre>
     <p><code>tell</code> and <code>start</code> fail with <code>Overloaded</code> when too much is already waiting, and the handler decides what to do about it. After <code>cancel</code> the message never arrives, even if the job had already finished.</p>
-    <p>You decide who does the slow work. Fork a helper inside <code>run</code>, and fork more to do more at once:</p>
-<pre tabindex="0"><code><span class="k">scope</span> {
-    <span class="k">let</span> helper = <span class="k">fork</span> { rooms.work() { <span class="k">move</span> t =&gt; translate(<span class="k">move</span> t) } }
-    <span class="c">// talk to your actors here</span>
-    std.tasks.<span class="t">Task</span>.cancel(<span class="k">move</span> helper)
+    <p>You decide who does the slow work, and how much of it at once. Here, four translations at a time:</p>
+<pre tabindex="0"><code><span class="k">fn</span> translators(team: atria.<span class="t">Team</span>&lt;u64, <span class="t">RoomMsg</span>, <span class="t">Translate</span>&gt;) <span class="k">needs</span> { std.tasks.<span class="t">Tasks</span>, std.sys.<span class="t">Clock</span> } {
+    team.work(<span class="n">4</span>) { <span class="k">move</span> t =&gt; translate(<span class="k">move</span> t) }
 }</code></pre>
-    <p>Cancel the helper when you're done. It never finishes by itself, so joining it waits forever.</p>
+    <p>Start your actors with <code>atria.run_with(.{}, { team =&gt; translators(team) })</code>. The helpers come and go with them.</p>
     <p class="more"><a href="https://github.com/dylbradley/atria/blob/main/examples/chat/chat.blood">Chat rooms with a slow translator</a></p>
+  </div>
+</section>
+
+<section id="keep">
+  <h2>Still there tomorrow</h2>
+  <div>
+    <p>Restart the bank and its fridges are empty. To keep them, say how a fridge turns into text and back, and start it with <code>atria.run_saved</code>:</p>
+<pre tabindex="0"><code><span class="k">fn</span> save(me: <span class="t">Fridge</span>) -&gt; <span class="t">Option</span>&lt;str&gt; { <span class="k">if</span> me.pints == <span class="n">0</span> { .<span class="t">None</span> } <span class="k">else</span> { .<span class="t">Some</span>(<span class="s">&quot;${me.pints}&quot;</span>) } }
+
+<span class="k">fn</span> load(key: str, saved: str) -&gt; <span class="t">Option</span>&lt;<span class="t">Fridge</span>&gt; {
+    <span class="k">let</span> pints = (<span class="k">try</span> std.num.parse_u64(saved)).ok() ?? <span class="k">return</span> .<span class="t">None</span>
+    .<span class="t">Some</span>(<span class="t">Fridge</span> { pints })
+}</code></pre>
+    <p>Where the text goes is up to you. The example keeps files, and its store is yours to copy.</p>
+    <p>Don't thank a donor and then lose the pints. <code>save_then</code> saves the fridge, and sends it a message once that has worked. Then it says thank you:</p>
+<pre tabindex="0"><code>.<span class="t">Give</span> { pints, reply } =&gt; {
+    me.pints += pints
+    ctx.save_then(.<span class="t">Given</span> { total: me.pints, reply })
+}
+.<span class="t">Given</span> { total, reply } =&gt; { <span class="k">let</span> _ = reply.send(total) },</code></pre>
+    <p>The program was killed 25 times while it was busy. It had confirmed 29,617 pints by then, and it still had every one of them.</p>
+    <p class="more"><a href="https://github.com/dylbradley/atria/blob/main/examples/vault/vault.blood">The bank that remembers</a></p>
   </div>
 </section>
 
@@ -188,12 +208,12 @@
   <h2>Where it hurts</h2>
   <div>
     <dl>
-      <dt>One crash takes everyone down.</dt><dd>An out-of-bounds index in one actor ends the program. Blood <a href="https://github.com/anomalyco/blood/issues/3113">can't contain that yet</a>.</dd>
-      <dt>Nothing is saved.</dt><dd>Restart, and every fridge is empty.</dd>
-      <dt>A slow handler blocks its neighbours.</dt><dd>Actors on the same worker share a thread and a mailbox.</dd>
-      <dt>Only so many callers can wait at once.</dt><dd>Each one <a href="https://github.com/anomalyco/blood/issues/1881">holds a thread</a>. On most machines it's about 250. In a small container it can be far fewer.</dd>
-      <dt>Closing time is abrupt.</dt><dd>When <code>run</code> ends, messages you already sent are handled. Timers, unfinished jobs and late messages between actors may be refused.</dd>
-      <dt>Raw channels are a loophole.</dt><dd>A handler can still block on a <code>std.sync.Channel</code>. Don't.</dd>
+      <dt>One crash takes everyone down.</dt><dd>An out-of-bounds index in one actor ends the program. Blood <a href="https://github.com/anomalyco/blood/issues/3113">can't contain that yet</a>. Code that worries you belongs in a program of its own.</dd>
+      <dt>A slow handler blocks its neighbours.</dt><dd>Actors on the same worker take turns.</dd>
+      <dt>An <code>ask</code> holds a thread.</dt><dd><a href="https://github.com/anomalyco/blood/issues/1881">Blood works that way</a>, so about 250 can wait at once. <code>atria.Questions</code> has one thread wait for thousands.</dd>
+      <dt>Only what was saved is safe.</dt><dd>Timers and jobs aren't. Every save writes the whole actor.</dd>
+      <dt>Closing time is abrupt, unless you say otherwise.</dt><dd>Messages you already sent are handled. Timers, unfinished jobs and messages between actors need <code>finish</code>, which gives them time.</dd>
+      <dt>Raw channels are a loophole.</dt><dd>A handler can still block on a <code>std.sync.Channel</code>. Don't. <a href="https://github.com/dylbradley/atria/blob/main/tools/handlers.py">This script</a> finds the obvious cases.</dd>
       <dt><code>explore</code> checks handlers only.</dt><dd>Full mailboxes and outboxes are outside it. Its clock moves when a timer fires, when you add a pause, or when a caller gives up just as one of those is due. The number of orders grows fast.</dd>
     </dl>
   </div>

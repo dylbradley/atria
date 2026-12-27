@@ -69,15 +69,16 @@ bank.tell("O-", .Donate { pints: 3 })?
 bank.ask("O-", std.time.millis(100)) { move reply => FridgeMsg.Take { pints: 2, reply } }?
 ```
 
-The whole program is [examples/bank](examples/bank/bank.blood). For something you can open in
-a browser, see [the waiting room](#put-it-on-the-web).
+The whole program is [examples/bank](examples/bank/bank.blood). For fridges that are still full after a
+restart, see [Blood that keeps](#blood-that-keeps). For something you can open in a browser, see
+[the waiting room](#put-it-on-the-web).
 
 ## Install
 
 You need Blood 0.0.25.
 
 ```sh
-blood pkg add https://github.com/dylbradley/atria --tag v0.2.1 --caps Clock --caps Scheduler
+blood pkg add https://github.com/dylbradley/atria --tag v0.3.0 --caps Clock --caps Scheduler
 ```
 
 Blood packages have to ask for what they touch. atria wants the clock, for deadlines and timers, and the
@@ -89,8 +90,8 @@ scheduler, for its workers. That's all it gets.
 Take out `reply.send(false)` above and the fridge stops compiling.
 
 **Fall asleep on the job.** A handler can't sleep, read the system clock, open a file or `ask` another
-actor. If it needs the time, `ctx.now()` has it. Slow work goes to a helper with `ctx.start`, and the
-result comes back as a message.
+actor. If it needs the time, `ctx.now()` has it. Slow work goes to a [helper](#slow-work), and the result comes
+back as a message.
 
 ## Did it happen or not?
 
@@ -101,6 +102,88 @@ You sent something and got an error. Sometimes it's safe to send it again. Somet
 | `Full`, `Unavailable`, `Expired` | No, and it never will | Sure |
 | `Timeout` | Maybe | Careful, it could happen twice |
 | `Refused` | Yes, and it chose not to answer | Up to you |
+
+## Slow work
+
+A chat room wants something translated. That takes a while, and a room full of people is waiting. So it
+calls `ctx.start` with the text and gets on with its day. Somebody else does the work:
+
+```blood
+fn translators(team: atria.Team<u64, RoomMsg, Translate>) needs { std.tasks.Tasks, std.sys.Clock } {
+    team.work(4) { move t => translate(move t) }
+}
+```
+
+That's four translations at a time. Start your actors with `atria.run_with(.{}, { team => translators(team) })`
+and atria looks after the helpers. They come and go with the actors. Changed your mind? After `ctx.cancel`
+the result never arrives, even if it was already on its way.
+
+[The whole chat room](examples/chat/chat.blood) has the rest.
+
+## Blood that keeps
+
+Switch off the bank at the top of this page and its fridges are empty. [This one's](examples/vault/vault.blood)
+aren't. It took two more functions, to turn a fridge into text and back:
+
+```blood
+fn save(me: Fridge) -> Option<str> { if me.pints == 0 { .None } else { .Some("${me.pints}") } }
+
+fn load(key: str, saved: str) -> Option<Fridge> {
+    let pints = (try std.num.parse_u64(saved)).ok() ?? return .None
+    .Some(Fridge { pints })
+}
+```
+
+Start it with `atria.run_saved`. A fridge is loaded when its first message arrives, and saved at the end or
+whenever a handler says `ctx.save()`. Where the text goes is up to you: a `Store` is three functions,
+`load`, `save` and `erase`. The example has [one that keeps files](examples/vault/files.blood), yours to copy.
+
+Now for the part people get wrong. You thank a donor, the power fails, and the pints were never written
+down. So save first and thank after:
+
+```blood
+.Give { pints, reply } => {
+    me.pints += pints
+    ctx.save_then(.Given { total: me.pints, reply })
+}
+.Given { total, reply } => { let _ = reply.send(total) },
+```
+
+`explore`, which you'll meet in a moment, can pull the plug at any point in a story. This is what it says
+if you thank them too early:
+
+```text
+breaks after 3 steps:
+  1. the donor gives 3 -> 3
+  2. the program dies and starts again, with 0 of 1 saves made
+  3. Ana takes 2 -> false
+```
+
+The real thing was put through it too: killed 25 times while it was busy. It had confirmed 29,617 pints by
+then, and it still had every one of them.
+
+## Putting them to bed
+
+An actor stays in memory until it calls `ctx.stop()`. With a hundred thousand of them you may not want
+that. Set `idle`, and one that has heard nothing for that long is forgotten, unless a timer or a job of its
+own is still under way:
+
+- With `run` or `run_with`, what it knew is gone. The next message makes a new one.
+- With `run_saved`, it's saved first, and its next message brings it back.
+
+These are the other settings, all in `atria.Config`:
+
+| Setting | Out of the box | What it does |
+| --- | --- | --- |
+| `workers` | 4 | Tasks that run the actors |
+| `mailbox` | 1024 | Messages that can wait for each worker. After that you get `Full` |
+| `per_actor` | 256 | How many of those can be for one actor, so a popular one can't crowd out the rest |
+| `outbox` | 1024 | Messages, and jobs, that a worker's actors can have waiting to go out |
+| `idle` | never | When to forget a quiet actor |
+| `finish` | no time | How long to go on for messages, jobs and timers still under way when you're done |
+| `keepers` | 4 | How many actors `run_saved` loads or saves at once |
+
+Wondering how it's going? `bank.stats()` counts the actors, what's waiting and what was turned away.
 
 ## Finding the bug that only happens on Fridays
 
@@ -187,19 +270,21 @@ breaks after 4 steps:
 ## Where it hurts
 
 - **One crash takes everyone down.** An out-of-bounds index in one actor ends the program. Blood
-  [can't contain that yet](https://github.com/anomalyco/blood/issues/3113).
-- **Nothing is saved.** Restart, and every fridge is empty.
-- **A slow handler blocks its neighbours**, the other actors on the same worker. They share a mailbox
-  too, so one very popular actor can fill it.
-- **Only so many callers can wait at once**, because each one
-  [holds a thread](https://github.com/anomalyco/blood/issues/1881). On most machines it's about 250. In a
-  small container it can be far fewer.
-- **Helpers must be cancelled, never joined.** `rooms.work` runs until you stop it. Join it and your
-  program waits forever.
-- **Closing time is abrupt.** When `run` ends, messages you already sent are handled. Timers, unfinished
-  jobs and late messages between actors may be refused.
+  [can't contain that yet](https://github.com/anomalyco/blood/issues/3113), and atria can't either. If some
+  code worries you, put it in a program of its own and have a helper talk to it. If you use `run_saved`,
+  what was saved is still there when you start again.
+- **A slow handler blocks its neighbours**, the other actors on the same worker. Their messages wait.
+- **An `ask` [holds a thread](https://github.com/anomalyco/blood/issues/1881) until it's answered.** On most
+  machines about 250 can wait at once. In a small container it can be far fewer. `atria.Questions` lets one
+  thread wait for as many answers as you like, and ten thousand is in the tests. But then that one thread
+  has to do something with them all.
+- **Only what was saved is safe.** Timers and jobs aren't saved. If the program dies, whatever changed after
+  the last save is lost. Every save writes the whole actor, so keep big things out of it.
+- **Closing time is abrupt unless you say otherwise.** When your block ends, messages you already sent are
+  handled. Timers, unfinished jobs and messages between actors may be refused. `finish` gives them time.
 - **Raw channels are a loophole.** Blood doesn't track waiting on a `std.sync.Channel`, so a handler can
-  still block on one. Don't.
+  still block on one. Don't. [tools/handlers.py](tools/handlers.py) finds the obvious cases. Run it in your
+  own workspace.
 - **`explore` checks your handlers only**, and only what your script does. Full mailboxes and outboxes are
   outside it. Its clock moves when a timer fires, when you add a pause, or when a caller gives up just as
   one of those is due. So a bug that needs an hour needs an hour's pause. The number of orders grows fast.
@@ -220,7 +305,7 @@ It comes out the same every time, whatever order the workers ran in. The code is
 
 ## Working on atria
 
-`tools/check.sh` runs everything, including a few handlers that must *not* compile. You need Clang 16
-or newer. No Clang? Point `ZIG` at a `zig` binary.
+`tools/check.sh` runs everything, including a few handlers that must *not* compile.
+You need Clang 16 or newer. No Clang? Point `ZIG` at a `zig` binary.
 
 Bugs and ideas go in [issues](https://github.com/dylbradley/atria/issues). [MIT](LICENSE) licensed.

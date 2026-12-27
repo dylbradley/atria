@@ -70,3 +70,53 @@ test "stats count what was turned down, dropped and is still to do" (seed: u64) 
         assert got.overloaded >= 3 && got.overloaded <= 8
     }
 }
+
+@derive(Copy)
+enum ParrotMsg { Squawk, Heard }
+
+impl Message for ParrotMsg { fn refuse(move m: ParrotMsg) {} }
+
+/// Parrot 1 says something to parrot 2 every millisecond.
+@derive(Copy)
+struct Parrot { heard: u64 }
+
+impl Actor<u64, ParrotMsg, NoWork> for Parrot {
+    fn create(key: u64, first: ParrotMsg) -> Option<Parrot> { .Some(Parrot { heard: 0 }) }
+    fn handle(mut me: Parrot, mut ctx: Context<u64, ParrotMsg, NoWork>, move msg: ParrotMsg) {
+        match move msg {
+            .Squawk => {
+                ctx.tell(2, .Heard) ?? ()
+                let _ = ctx.after(std.time.millis(1), .Squawk)
+            }
+            .Heard => me.heard += 1,
+        }
+    }
+    fn close(move me: Parrot) {}
+}
+
+test "messages for an actor that takes forever to load pile up only so far" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let rig = rig_new(1_000, 0)
+        defer rig_release(move rig)
+        let (waiting, loaded, lost) = parrots(rig)
+        assert waiting >= 930 && waiting <= 940
+        assert loaded >= 975 && loaded <= 990
+        assert lost == 0
+    }
+}
+
+/// Runs two parrots. Returns how often the first was turned down until just before the second is loaded, and
+/// until long after, and how many messages were lost.
+fn parrots(rig: Rig) -> (u64, u64, u64) needs { std.tasks.Tasks, std.sys.Clock } {
+    provide { Rigged(rig) } {
+        run_saved<Parrot, u64, ParrotMsg, NoWork, (u64, u64, u64)>(Config { workers: 1, mailbox: 8, outbox: 8 }, { team => no_helpers(team) }) { all =>
+            let _ = try all.tell(1, .Squawk)
+            wait(1_950)
+            let before = all.stats()
+            wait(2_000)
+            let after = all.stats()
+            // 8 in the lobby, 8 in the outbox, and the rest turned down until it is loaded.
+            (before.overloaded, after.overloaded, after.dropped)
+        }
+    }
+}

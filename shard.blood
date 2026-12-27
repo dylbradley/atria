@@ -190,7 +190,8 @@ priv fn shard_fire<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard 
     shard_ring(mut s, now, alarm.pending)
 }
 
-/// Delivers one timer's message now, or one that waited for a save. Its alarm, if still queued, is skipped later.
+/// Delivers one timer's message now, or one that waited for a save. Its alarm, if still queued, is skipped
+/// later.
 priv fn shard_ring<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(mut s: Shard<K, A, M, J>, now: u64, pending: Pending) -> bool {
     let taken = context_take(mut s.ctx, pending)
     let .Some(w) = move taken else { return false }
@@ -212,6 +213,9 @@ priv fn idle_sweep<K, A: ?Discard, M: ?Discard + std.Storable, J>(mut s: Shard<K
     s.idle = move live
 }
 
+/// How long to leave idle actors alone when too many are being saved.
+priv const EVICT_AGAIN_NS: u64 = 1_000_000
+
 /// Forgets actors that have been idle long enough, once they are saved if they are to be. Returns when to
 /// look again.
 priv fn shard_evict<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable, J>(mut s: Shard<K, A, M, J>, now: u64) -> Option<u64> {
@@ -230,6 +234,11 @@ priv fn shard_evict<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard
         if again > now {
             s.idle.push(IdleCheck { at: again, owner: check.owner })
         } else if again > 0 {
+            // Forgetting many at once would fill the memory with what is to be saved. The rest can wait.
+            if s.ctx.saving && s.changes.len() >= MOST_CHANGES {
+                s.idle.push(check)
+                break .Some(now + EVICT_AGAIN_NS)
+            }
             if s.ctx.saving && !shard_is_safe(mut s, check.owner.slot) {
                 // If that needed no write, it is safe now. If it did, [[shard_changed]] looks again.
                 if !shard_is_safe(mut s, check.owner.slot) {

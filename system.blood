@@ -116,6 +116,8 @@ pub struct Team<K, M, J> {
     priv inboxes: Vec<std.sync.Channel<Envelope<K, M>>>,
     /// One per worker, for what mustn't wait for room in a mailbox.
     priv late: Vec<std.sync.Channel<Envelope<K, M>>>,
+    /// Whether somebody woke each worker since it last looked there, so that nobody else has to.
+    priv nudged: Vec<std.sync.Atomic<bool>>,
     priv jobs: std.sync.Channel<Assigned<J>>,
 }
 
@@ -192,8 +194,8 @@ pub fn run_with<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Has
 /// matters, and answer with [[Context.save_then]] if you promise it is safe. Timers and jobs aren't saved:
 /// set them again in the first message after [[Actor.load]] if you need them.
 ///
-/// At the end each save is tried once more at least, and until [[Config]] `finish` is over. One system at a
-/// time may use a store: two would overwrite each other.
+/// At the end each save is tried at least once, and until [[Config]] `finish` is over. Cancelling skips that.
+/// One system at a time may use a store: two would overwrite each other.
 @inline
 pub fn run_saved<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable + std.Show, M: ?Discard + std.Storable + std.Portable + Message, J: std.Portable, R: std.Storable>(
     config: Config, helpers: |Team<K, M, J>| -> () from {}, body: |System<K, M, J>| -> R from {},
@@ -227,16 +229,18 @@ priv fn system_new<K: std.Portable, M: ?Discard + std.Portable, J: std.Portable>
     let workers = std.num.max(config.workers, 1)
     let inboxes: Vec<std.sync.Channel<Envelope<K, M>>> = Vec.new_linear()
     let late: Vec<std.sync.Channel<Envelope<K, M>>> = Vec.new_linear()
+    let nudged: Vec<std.sync.Atomic<bool>> = []
     let dials: Vec<std.sync.Atomic<u64>> = []
     for _ in 0..workers * DIALS + 1 { dials.push(std.sync.Atomic.new(0)) }
     let seats: Vec<std.sync.Atomic<u32>> = []
     for _ in 0..workers {
         inboxes.push_linear(std.sync.Channel.new(std.num.max(config.mailbox, 1)))
         late.push_linear(std.sync.Channel.unbounded())
+        nudged.push(std.sync.Atomic.new(false))
     }
     if config.per_actor > 0 { for _ in 0..workers * SEATS { seats.push(std.sync.Atomic.new(0)) } }
     System {
-        team: Team { inboxes, late, jobs: std.sync.Channel.new(std.num.max(config.outbox, 1)) },
+        team: Team { inboxes, late, nudged, jobs: std.sync.Channel.new(std.num.max(config.outbox, 1)) },
         workers, dials, seats, per_actor: config.per_actor, saving, errands: std.sync.Channel.unbounded(),
     }
 }
@@ -244,7 +248,7 @@ priv fn system_new<K: std.Portable, M: ?Discard + std.Portable, J: std.Portable>
 /// Refuses whatever never reached a worker.
 priv fn system_release<K: std.Portable, M: ?Discard + std.Portable + Message, J: std.Portable>(move sys: System<K, M, J>) {
     let System { team, errands, .. } = move sys
-    let Team { inboxes, late, jobs } = move team
+    let Team { inboxes, late, jobs, .. } = move team
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move errands)
     Vec.drain_with(move inboxes) { move ch => std.sync.Channel.close_drain(move ch) { move e => envelope_refuse(move e) } }
@@ -331,7 +335,7 @@ priv fn team_help<K: std.Portable, M: ?Discard + std.Portable + Message, J: std.
 
 priv fn send_late<K: std.Portable, M: ?Discard + std.Portable + Message, J>(team: Team<K, M, J>, to: u64, move e: Envelope<K, M>) {
     match move team.late.view_linear()[to].try_send(move e) {
-        .Ok(_) => nudge(team, to),
+        .Ok(_) => if team.nudged[to].swap(true, .AcqRel) == false { nudge(team, to) },
         .Err(.Full { item }) => envelope_refuse(move item),
         .Err(.Closed { item }) => envelope_refuse(move item),
     }
@@ -561,8 +565,9 @@ priv linear struct Worker<K, A, M, J> {
     loading: Map<K, u64>,
     lobby: Vec<Option<Queue<Envelope<K, M>>>>,
     free: Vec<u64>,
-    /// Messages in the lobby.
+    /// Messages in the lobby, and how many are too many.
     seated: u64,
+    seats: u64,
     sent: u64,
     got: u64,
 }
@@ -574,11 +579,11 @@ priv fn own<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + 
     let w: Worker<K, A, M, J> = worker_new(me, config, sys)
     let inbox = sys.team.inboxes.view_linear()[me]
     let late = sys.team.late.view_linear()[me]
-    let lobby_size = std.num.max(config.mailbox, 1)
     let closed = false
     loop {
         // Any handler may be slow, so each message gets the time it starts at.
         for _ in 0..BATCH { if !shard_fire(mut w.shard, std.sys.Clock.now()) { break } }
+        let _ = sys.team.nudged[me].swap(false, .AcqRel)
         loop {
             let done = late.try_recv()
             let .Ok(e) = move done else { break }
@@ -594,10 +599,10 @@ priv fn own<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + 
         let nap = nap_ns(alarm, next_idle, next_again, std.sys.Clock.now())
         let unsent = w.shard.ctx.held + queue_len(w.shard.ctx.jobs) + queue_len(w.shard.ctx.out)
         if w.shard.ctx.held > 0 || queue_len(w.shard.ctx.jobs) > 0 { nap = std.num.min(nap, RETRY_NS) }
-        if queue_len(w.shard.ctx.out) > 0 { nap = 0 }
+        if queue_len(w.shard.ctx.out) > 0 && w.seated < w.seats { nap = 0 }
         // With that many waiting for the store, let the rest wait in the mailbox. And before stopping, see
         // to those who are still waiting.
-        if w.seated >= lobby_size || (closed && w.seated > 0) {
+        if w.seated >= w.seats || (closed && w.seated > 0) {
             let back = late.recv_timeout(nap)
             match move back {
                 .Ok(e) => accept(mut w, sys, move e),
@@ -626,7 +631,7 @@ priv fn own<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + 
         }
         for _ in 1..BATCH {
             flush(mut w, sys)
-            if w.seated >= lobby_size { break }
+            if w.seated >= w.seats { break }
             let more = inbox.try_recv()
             let .Ok(e) = move more else { break }
             accept(mut w, sys, move e)
@@ -634,13 +639,13 @@ priv fn own<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + 
     }
     // If we were cancelled, somebody may still be trying to get in.
     std.sync.Channel.close(inbox)
-    if sys.saving { put_away(mut w.shard, me, sys, std.num.max(config.finish.ns, 0).to_u64()) }
+    if sys.saving { put_away(mut w.shard, me, sys) }
     report(w, sys.dials)
     let _ = worker_close(move w)
 }
 
 priv fn worker_new<K, A: ?Discard, M: ?Discard + std.Storable, J>(me: u64, config: Config, sys: System<K, M, J>) -> Worker<K, A, M, J> {
-    let w: Worker<K, A, M, J> = Worker { me, shard: shard_new(config, me), stuck: Vec.new_linear(), loading: Map.new(), lobby: Vec.new_linear(), free: [], seated: 0, sent: 0, got: 0 }
+    let w: Worker<K, A, M, J> = Worker { me, shard: shard_new(config, me), stuck: Vec.new_linear(), loading: Map.new(), lobby: Vec.new_linear(), free: [], seated: 0, seats: std.num.max(config.mailbox, 1), sent: 0, got: 0 }
     w.shard.ctx.saving = sys.saving
     for _ in 0..sys.workers { w.stuck.push_linear(queue_new()) }
     w
@@ -661,13 +666,17 @@ priv fn queue_refuse<K, M: ?Discard + Message>(move q: Queue<Envelope<K, M>>) {
 }
 
 /// Saves every actor that changed, once the system has stopped. Tries each at least once, and those that
-/// fail until `finish` is over.
-priv fn put_away<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable, M: ?Discard + std.Storable + std.Portable + Message, J: std.Portable>(mut shard: Shard<K, A, M, J>, me: u64, sys: System<K, M, J>, finish: u64) needs { std.sys.Clock } {
-    let deadline = std.sys.Clock.now() + finish
+/// fail until [[Config]] `finish` is over.
+priv fn put_away<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable, M: ?Discard + std.Storable + std.Portable + Message, J: std.Portable>(mut shard: Shard<K, A, M, J>, me: u64, sys: System<K, M, J>) needs { std.sys.Clock } {
+    let deadline = sys.dials[sys.workers * DIALS].load(.Acquire)
     // No handler runs any more, so nobody waits to hear that something is safe.
     shard.closing = true
-    shard_save_all(mut shard)
+    let left = shard_unsaved(shard)
     loop {
+        while shard.changes.len() < MOST_CHANGES {
+            let key = left.pop() ?? break
+            shard_change(mut shard, key, .Save, [])
+        }
         let again = shard_again(mut shard, std.sys.Clock.now())
         send_errands(mut shard, me, sys)
         if shard.changes.len() == 0 { return }
@@ -842,6 +851,8 @@ priv fn flush<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash 
         for to in 0..w.stuck.len() { unstick(mut w.shard.ctx.held, inboxes[to], mut w.stuck[to]) }
     }
     for _ in 0..BATCH {
+        // They may be for an actor that is being loaded. What stays here counts towards the outbox's limit.
+        if w.seated >= w.seats { break }
         let next = queue_pop(mut w.shard.ctx.out)
         let .Some(o) = move next else { break }
         let Outgoing { from: _, key, msg } = move o

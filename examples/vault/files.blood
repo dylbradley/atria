@@ -6,7 +6,8 @@ namespace vault
 /// the disk by the time it returns, and the old file stays until the new one is complete.
 ///
 /// The files are named after the keys, so a key can't be longer than about 200 characters as `std.Show`
-/// writes it. Give each kind of actor a folder of its own.
+/// writes it. Give each kind of actor a folder of its own. If the program is killed halfway through a save, a
+/// file with `.blood-tmp` in its name can stay behind. It is safe to delete.
 pub layer Files(folder: str): atria.Store needs { std.sys.Fs } {
     fn load(key: str) -> Option<str> fails { atria.StoreError } {
         try { .Some(std.sys.Fs.read_text(file_of(folder, key))?) } catch {

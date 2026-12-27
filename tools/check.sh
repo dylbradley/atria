@@ -18,13 +18,13 @@ said=$(cd "$(dirname "$vault")" && for args in "give O- 3" "take O- 2" "take O- 
 2 of O-, coming up
 we don't have 2 of O-
 thank you, that makes 5 of O-" ] || { echo "FAIL: the vault said: $said"; exit 1; }
-# The README shows the bank's fridge, so it has to be the real one.
+# What the README shows has to be the real thing.
 python3 - <<'PY'
-import re, sys
+import glob, re, sys
 flat = lambda text: "\n".join(line.strip() for line in text.strip().splitlines())
-bank = "\n".join(flat(open("examples/bank/" + name).read()) for name in ("bank.blood", "bank_tests.blood"))
+real = "\n".join(flat(open(name).read()) for name in sorted(glob.glob("examples/*/*.blood")))
 for block in re.findall(r"```blood\n(.*?)```", open("README.md").read(), re.S):
-    if flat(block) not in bank: sys.exit("FAIL: a README block isn't in examples/bank:\n" + block)
+    if flat(block) not in real: sys.exit("FAIL: a README block isn't in the examples:\n" + block)
 PY
 blood run --release chat.main
 # The web example, for real: somebody opens a page, talks, reads the room back and is told the news.

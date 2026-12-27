@@ -1,11 +1,13 @@
 /// Many small actors, one owner each, run by a few worker tasks.
 ///
 /// An actor is a value with a key: a room, a player, a device. It handles one message at a time and
-/// nothing else can touch its state. Write an [[Actor]], then talk to it through [[run]].
+/// nothing else can touch its state. Write an [[Actor]], then talk to it through [[run]], or [[run_with]] if
+/// it has slow work to do, or [[run_saved]] if it should outlive the program.
 ///
 /// A handler has no `needs`, so it can't sleep, read a clock, reach the network or ask another actor.
 /// That lets [[explore]] run the same handler in every message order. Blood doesn't track waiting on
-/// a raw `std.sync.Channel`, so a handler could still block its worker with one. Don't.
+/// a raw `std.sync.Channel`, so a handler could still block its worker with one. Don't. The script
+/// `tools/handlers.py` in atria's repository finds the obvious cases.
 namespace atria
 
 /// A message an actor can receive.
@@ -74,7 +76,7 @@ pub fn Error.may_have_run(e: Error) -> bool { e is .Timeout | .Refused }
 @derive(Copy, Eq, Show)
 pub struct Overloaded { pub limit: u64 }
 
-/// Limits for [[run]].
+/// Limits for [[run]], [[run_with]] and [[run_saved]].
 @derive(Copy, Eq, Show)
 pub struct Config {
     /// Worker tasks. Each owns the actors whose keys route to it.
@@ -91,8 +93,9 @@ pub struct Config {
     /// keeps every actor in memory until it stops. Forgetting loses its state, unless [[run_saved]] keeps
     /// it: then the actor is saved first and comes back with its next message.
     pub idle: std.time.Duration = std.time.Duration { ns: 0 },
-    /// How long to carry on once `body` has returned, for messages between actors, jobs, and timers due
-    /// in that time. Stops as soon as nothing is left. Zero drops them.
+    /// How long to carry on once `body` has returned, for messages between actors, jobs, timers due in that
+    /// time and saves that fail. Stops as soon as nothing is left. Zero drops them, though [[run_saved]]
+    /// tries each last save once.
     pub finish: std.time.Duration = std.time.Duration { ns: 0 },
     /// For [[run_saved]]: how many actors are read or written at a time.
     pub keepers: u64 = 4,
