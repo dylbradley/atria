@@ -18,15 +18,15 @@ h1{margin:0 -40px;line-height:0}
 h1 img{width:100%;height:auto}
 .intro{max-width:760px;margin-top:8px}
 .lead{font-size:20px;line-height:1.55;margin:0 0 12px;text-wrap:pretty}
-.install{display:flex;align-items:center;margin:28px 0;background:var(--panel);border-left:3px solid var(--fill)}
-.install code{flex:1;min-width:0;padding:14px 18px;overflow-x:auto;white-space:nowrap}
+.install{display:flex;align-items:center;margin:28px 0 12px;background:var(--panel);border-left:3px solid var(--fill)}
+.install code{flex:1;min-width:0;padding:14px 18px;overflow-wrap:anywhere}
 button{font:inherit;color:var(--ink);background:none;border:0;cursor:pointer}
 #hold:not([hidden]){display:block;position:relative;margin:-24px 0 0 auto;padding:4px 0;color:var(--dim);font-size:14px}
 #hold:hover{color:var(--ink)}
 @media (prefers-reduced-motion:reduce){#hold:not([hidden]){display:none}}
 #copy{align-self:stretch;padding:0 18px;color:var(--dim)}
 #copy:hover{color:var(--ink)}
-nav{display:flex;flex-wrap:wrap;gap:4px 26px}
+nav{margin-top:28px;display:flex;flex-wrap:wrap;gap:4px 26px}
 nav a{padding:6px 0}
 
 section{display:grid;grid-template-columns:220px minmax(0,1fr);gap:0 48px;margin-top:112px;scroll-margin-top:32px}

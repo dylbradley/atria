@@ -28,7 +28,8 @@
   <div class="intro">
     <p class="lead">Actors for <a href="https://blood-lang.org/">Blood</a>. Small things with a name, private state and a queue. One message at a time, no locks.</p>
     <p class="dim"><span class="warn">Early.</span> Blood is pre-alpha and atria is younger than Blood. Please don't run an actual blood bank on it.</p>
-    <div class="install"><code id="cmd" tabindex="0">blood pkg add https://github.com/dylbradley/atria --tag v0.1.0</code><button type="button" id="copy">copy</button></div>
+    <div class="install"><code id="cmd" tabindex="0">blood pkg add https://github.com/dylbradley/atria --tag v0.1.0 --caps Clock --caps Scheduler</code><button type="button" id="copy">copy</button></div>
+    <p class="dim">The clock is for deadlines and timers, the scheduler for its workers. That's all it gets.</p>
     <nav aria-label="On this page">
       <a href="#start">first actor</a><a href="#ask">asking</a><a href="#slow">slow work</a><a href="#explore">break it</a><a href="#limits">where it hurts</a><a href="https://github.com/dylbradley/atria">source</a>
     </nav>

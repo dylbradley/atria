@@ -63,8 +63,11 @@ and gossip, see the [chat rooms](examples/chat/chat.blood).
 You need Blood 0.0.25.
 
 ```sh
-blood pkg add https://github.com/dylbradley/atria --tag v0.1.0
+blood pkg add https://github.com/dylbradley/atria --tag v0.1.0 --caps Clock --caps Scheduler
 ```
+
+Blood packages have to ask for what they touch. atria wants the clock, for deadlines and timers, and the
+scheduler, for its workers. That's all it gets.
 
 ## What the compiler won't let you do
 
