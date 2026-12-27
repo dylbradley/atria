@@ -162,7 +162,8 @@ fn serve(rooms: atria.System<str, RoomMsg, Publish>, signals: std.sys.SignalWatc
         let departures: std.sync.Channel<Departure> = std.sync.Channel.unbounded()
         defer std.sync.Channel.release(move departures)
         // Requests are counted from 1 each time the server starts. A page can outlive that, so begin where no
-        // earlier run got to: a thousand for every millisecond since 1970, which JavaScript still counts exactly.
+        // earlier run got to, unless somebody set the clock back: a thousand for every millisecond since
+        // 1970. JavaScript still counts that exactly.
         let first = (std.sys.Clock.wall().ns / 1_000_000 * 1_000).to_u64()
         provide { Back(rooms), Front(rooms, departures, page, first), http.WorkerLane.FromPool(pool) } {
             scope {

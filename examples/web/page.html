@@ -97,7 +97,11 @@ async function load() {
   loading = false
   const news = early
   early = []
-  news.forEach(hear)
+  for (const one of news) {
+    hear(one)
+    // That led to another read. The rest was published before it, so it will be in there.
+    if (loading) break
+  }
 }
 
 function hear(news) {

@@ -11,7 +11,7 @@ pub struct Line { number: u64, from: str, text: str }
 pub struct View { life: u64, people: Vec<str>, lines: Vec<Line> }
 
 pub linear enum RoomMsg {
-    /// A page opened. `visit` is larger for every new page, also after a restart.
+    /// A page opened. Whoever sends this must make `visit` larger for every new page, also after a restart.
     Open { visit: u64, name: str },
     /// That page closed.
     Close { visit: u64 },
