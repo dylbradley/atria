@@ -11,7 +11,8 @@ test "every pint is in the fridge or with someone who was told yes" {
     let report = atria.explore<Fridge, str, FridgeMsg, atria.NoWork>(.{}, 3, busy_morning, atria.no_work) { now =>
         let given = 3 * now.done(0)
         let taken = 2 * now.told("true")
-        now.all { _, fridge => fridge.pints + taken == given }
+        let gone = given > 0 && now.count { _, _ => true } == 0
+        !gone && now.all { _, fridge => fridge.pints + taken == given }
     }
     assert report.is_proved()
 }

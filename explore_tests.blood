@@ -297,6 +297,71 @@ test "messages from one actor to another stay in order" {
     assert r.is_proved()
 }
 
+/// Forwards one letter to house 2 and stops, so the next letter gets a new forwarder.
+@derive(Copy)
+struct Forwarder { last: u64, in_order: bool }
+
+impl Actor<u64, PostMsg, NoWork> for Forwarder {
+    fn create(key: u64, first: PostMsg) -> Option<Forwarder> { .Some(Forwarder { last: 0, in_order: true }) }
+    fn handle(mut me: Forwarder, mut ctx: Context<u64, PostMsg, NoWork>, move msg: PostMsg) {
+        let number = match msg { .Letter { number } => number, .Go => 0 }
+        if number < 10 {
+            ctx.tell(2, .Letter { number: number + 10 }) ?? ()
+            ctx.stop()
+            return
+        }
+        if number < me.last { me.in_order = false }
+        me.last = number
+    }
+    fn close(move me: Forwarder) {}
+}
+
+test "messages stay in order when their sender stops and is made again" {
+    let r = explore<Forwarder, u64, PostMsg, NoWork>(.{}, 1, { _, n =>
+        if n < 2 { .Some(Event.tell(1, "letter $n", PostMsg.Letter { number: n })) } else { .None }
+    }, no_work) { s => s.all { _, f => f.in_order } }
+    assert r.is_proved()
+}
+
+/// House 1 writes itself a letter. House 2 keeps the worker busy.
+@derive(Copy)
+struct Diarist { wrote: bool }
+
+impl Actor<u64, RoomMsg, NoWork> for Diarist {
+    fn create(key: u64, first: RoomMsg) -> Option<Diarist> { .Some(Diarist { wrote: false }) }
+    fn handle(mut me: Diarist, mut ctx: Context<u64, RoomMsg, NoWork>, move msg: RoomMsg) {
+        match move msg {
+            .Kick => ctx.tell(1, .Close) ?? (),
+            .Join { user: _ } => for _ in 0..200 { ctx.tell(3, .Close) ?? () },
+            .Close => me.wrote = true,
+            .Count { reply } => { let _ = reply.send(if me.wrote { 1 } else { 0 }) },
+            other => Message.refuse(move other),
+        }
+    }
+    fn close(move me: Diarist) {}
+}
+
+test "a busy worker lets a caller overtake a message an actor sent itself" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let seen = run<Diarist, u64, RoomMsg, NoWork, Result<u64, Error>>(Config { workers: 1 }) { all =>
+            try {
+                all.tell(2, .Join { user: 1 })?
+                all.tell(1, .Kick)?
+                all.ask(1, std.time.millis(1_000)) { move reply => RoomMsg.Count { reply } }?
+            }
+        }
+        assert seen == .Ok(0)
+    }
+    let r = explore<Diarist, u64, RoomMsg, NoWork>(.{}, 1, { _, n =>
+        match n {
+            0 => .Some(Event.tell(1, "kick", RoomMsg.Kick)),
+            1 => .Some(Event.ask(1, "count") { move reply => RoomMsg.Count { reply } }),
+            _ => .None,
+        }
+    }, no_work) { s => s.told("0") == 0 }
+    assert r.to_str() == "breaks after 2 steps:\n  1. kick\n  2. count -> 0"
+}
+
 test "messages from one actor to two others arrive in any order" {
     let r = explore<Post, u64, PostMsg, NoWork>(.{}, 1, { _, n => send_post(n) }, no_work) { s =>
         s.count { k, _ => k == 3 } == 0 || s.count { k, _ => k == 2 } == 1
@@ -365,6 +430,30 @@ test "a pause after a question starts when the answer comes" {
 test "a caller can give up at any time, and only then goes on" {
     let r = explore<Desk, u64, DeskMsg, NoWork>(.{}, 2, { c, n => ask_then_use(c, n, 2) }, no_work) { s => s.all { _, d => d.used_after < 15 } }
     assert r.to_str() == "breaks after 5 steps:\n  1. request\n  2. time passes, to 10 ms\n  3. the caller in step 1 stops waiting\n  4. time passes, to 15 ms\n  5. use"
+}
+
+/// Answers after 10 ms, and notes whether it was used 15 ms after the question though nobody heard.
+@derive(Copy)
+struct Prompt { asked: u64, missed: bool, late: bool }
+
+impl Actor<u64, DeskMsg, NoWork> for Prompt {
+    fn create(key: u64, first: DeskMsg) -> Option<Prompt> { .Some(Prompt { asked: 0, missed: false, late: false }) }
+    fn handle(mut me: Prompt, mut ctx: Context<u64, DeskMsg, NoWork>, move msg: DeskMsg) {
+        match move msg {
+            .Request { reply } => {
+                me.asked = ctx.now()
+                let _ = ctx.after(std.time.millis(10), .Answer { reply })
+            }
+            .Answer { reply } => me.missed = !reply.send(true),
+            .Use => me.late = me.missed && ctx.now() - me.asked >= 15_000_000,
+        }
+    }
+    fn close(move me: Prompt) {}
+}
+
+test "a caller can give up just as its answer is due" {
+    let r = explore<Prompt, u64, DeskMsg, NoWork>(.{}, 1, { _, n => ask_then_use(0, n, 1) }, no_work) { s => s.all { _, p => !p.late } }
+    assert r.to_str() == "breaks after 5 steps:\n  1. request\n  2. the caller in step 1 stops waiting, 10 ms in\n  3. a timer fires, 10 ms in\n  4. time passes, to 15 ms\n  5. use"
 }
 
 test "answers in one step claim no order" {

@@ -136,7 +136,8 @@ be in the fridge or with someone who was told yes:
 let report = atria.explore<Fridge, str, FridgeMsg, atria.NoWork>(.{}, 3, busy_morning, atria.no_work) { now =>
     let given = 3 * now.done(0)
     let taken = 2 * now.told("true")
-    now.all { _, fridge => fridge.pints + taken == given }
+    let gone = given > 0 && now.count { _, _ => true } == 0
+    !gone && now.all { _, fridge => fridge.pints + taken == given }
 }
 assert report.is_proved()
 ```
@@ -163,9 +164,9 @@ supply the messages and what the slow jobs return. The handlers are the ones you
   jobs and late messages between actors may be refused.
 - **Raw channels are a loophole.** Blood doesn't track waiting on a `std.sync.Channel`, so a handler can
   still block on one. Don't.
-- **`explore` checks your handlers only**, and only what your script does. Full mailboxes are outside it.
-  Its clock moves when a timer fires or you add a pause, so a bug that needs an hour needs an hour's pause.
-  The number of orders grows fast. Keep the stories short.
+- **`explore` checks your handlers only**, and only what your script does. Full mailboxes and outboxes are
+  outside it. Its clock moves when a timer fires or you add a pause, so a bug that needs an hour needs an
+  hour's pause. The number of orders grows fast. Keep the stories short.
 
 ## About that heart
 

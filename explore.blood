@@ -29,8 +29,8 @@ pub fn Event.tell<K, M: ?Discard>(move key: K, move label: str, move msg: M) -> 
 }
 
 /// Asks the actor at `key` a question, as [[System.ask]] does. The client waits, and goes on to its next
-/// event when it hears the answer or stops waiting, which it may do at any point. What it hears is in
-/// [[Scene.answers]].
+/// event when it hears the answer or stops waiting. It may stop between any two steps, or just as
+/// something falls due. What it hears is in [[Scene.answers]].
 pub fn Event.ask<K, M: ?Discard, R: std.Portable>(move key: K, move label: str, make: |move Reply<R>| -> M from {}) -> Event<K, M> {
     let hears = std.sync.Channel.new<str>(1)
     let msg = make(Reply { to: Caller.Pretend { sink: hears.sink() } })
@@ -66,7 +66,9 @@ pub struct Scene<K, A> {
     priv sent: [u64],
 }
 
-/// Whether `rule` is true of every actor, including one that stopped in this step.
+/// Whether `rule` is true of every living actor, and of one that stopped in this step. That one is seen
+/// as its handler left it, before [[Actor.close]]: what closing does, such as refusing a caller, shows
+/// only once it is gone. True if there are no actors, so use [[Scene.count]] too if one has to be there.
 pub fn Scene.all<K, A: ?Discard>(s: Scene<K, A>, rule: |K, A| -> bool) -> bool {
     for slot in s.slots { if slot is .Some(x) { if !rule(x.key, x.state) { return false } } }
     for x in s.stopped { if !rule(x.key, x.state) { return false } }
@@ -122,11 +124,11 @@ pub fn Report.to_str(r: Report) -> str {
 /// Tries every order in which these things can happen, on the handlers you ship:
 ///
 /// - Each of `clients` goes through its events, `script(client, step)`, from step 0 until `.None`.
-/// - A client waiting for an answer stops waiting.
+/// - A client waiting for an answer stops waiting, now or just as the next timer or pause is due.
 /// - Actors' messages to each other arrive, in order between any two actors.
 /// - Jobs finish, with the result of `job`.
 /// - The next timer fires, or the next [[Event.pause]] ends. When several are due together, any may go
-///   first.
+///   first, except that an actor's own timers fire oldest first.
 ///
 /// `rule` must hold after each step. It sees the actors and what callers have heard.
 ///
@@ -134,9 +136,10 @@ pub fn Report.to_str(r: Report) -> str {
 /// pause long enough to break it. Something due later never happens first, though a busy worker can be
 /// that late. A message from a client is handled before that client's next event; for two that may cross,
 /// use two clients. An actor's message to itself may come after someone else's, as it can on a busy
-/// worker. Mailbox limits, a question that expires in line and [[System]] itself aren't explored. The
-/// outbox has its default limit, and an order in which a handler hits it counts as cut short. A handler
-/// that traps ends the test.
+/// worker. Mailbox limits, a question that expires in line and [[System]] itself aren't explored. Nor is
+/// [[Overloaded]]: an order in which one handler fills the outbox alone counts as cut short, but in
+/// [[run]] an actor shares it with its neighbours and may find it full at any time. A handler that traps
+/// ends the test.
 pub fn explore<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Show, M: ?Discard + std.Storable + Message, J>(
     limits: Limits, clients: u64, script: |u64, u64| -> Option<Event<K, M>> from {}, job: |move J| -> M from {}, rule: |Scene<K, A>| -> bool,
 ) -> Report {
@@ -172,7 +175,7 @@ pub fn explore<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash
                 if step == path.len() { path.push(Choice { taken: 0, of: options.len() }) }
                 match options[path[step].taken] {
                     .Client { index, gone } => world_act(mut world, index, gone),
-                    .GiveUp { index } => world_give_up(mut world, index),
+                    .GiveUp { index, late } => world_give_up(mut world, index, late),
                     .Wire { index } => world_carry(mut world, index),
                     .Job { index } => {
                         let Started { pending, job: given } = world.running.remove(index) ?? break
@@ -181,6 +184,7 @@ pub fn explore<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash
                     .Timer { pending } => world_ring(mut world, pending),
                     .Forget { slot } => world_forget(mut world, slot),
                 }
+                world_collect(mut world)
                 world_listen(mut world)
                 let fine = rule(world_scene(world))
                 // An actor that stopped is checked once more without it, as closing it may refuse a caller.
@@ -216,7 +220,7 @@ pub fn explore<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash
 
 @derive(Copy) priv enum Ending { Finished, Cut, Broken }
 
-@derive(Copy) priv enum Step { Client { index: u64, gone: bool }, GiveUp { index: u64 }, Wire { index: u64 }, Job { index: u64 }, Timer { pending: Pending }, Forget { slot: u64 } }
+@derive(Copy) priv enum Step { Client { index: u64, gone: bool }, GiveUp { index: u64, late: bool }, Wire { index: u64 }, Job { index: u64 }, Timer { pending: Pending }, Forget { slot: u64 } }
 
 /// Moves to the next untried order. Returns `false` when there is none.
 priv fn next_path(mut path: Vec<Choice>) -> bool {
@@ -246,7 +250,9 @@ priv linear struct World<K, A, M, J> {
     busy: Vec<bool>,
     asked: Vec<Question>,
     answers: Vec<Answer>,
+    /// Messages between actors, and the key each came from.
     wires: Vec<Outgoing<K, M>>,
+    senders: Vec<K>,
     running: Vec<Started<J>>,
     story: Vec<str>,
 }
@@ -256,7 +262,7 @@ priv fn world_new<K, A: ?Discard, M: ?Discard + std.Storable, J>(forget: bool) -
     shard.keep = true
     World {
         shard, now: 0, forget, ready: Vec.new_linear(), due: [], sent: [], busy: [], asked: Vec.new_linear(), answers: [],
-        wires: Vec.new_linear(), running: [], story: [],
+        wires: Vec.new_linear(), senders: [], running: [], story: [],
     }
 }
 
@@ -293,11 +299,13 @@ priv fn world_soon<K, A: ?Discard, M: ?Discard + std.Storable + Message, J>(mut 
     std.num.max(soon, w.now)
 }
 
-/// Everything that could happen next. Also collects what the last handler asked for.
-priv fn world_options<K: std.Eq, A: ?Discard, M: ?Discard + std.Storable + Message, J>(mut w: World<K, A, M, J>) -> Vec<Step> {
+/// Collects what the last handler asked for, while the actor it was for can still be found.
+priv fn world_collect<K: std.Clone, A: ?Discard, M: ?Discard + std.Storable, J>(mut w: World<K, A, M, J>) {
     loop {
         let next = queue_pop(mut w.shard.ctx.out)
         let .Some(o) = move next else { break }
+        for slot in w.shard.slots.view_linear() { if slot is .Some(x) { if x.life == o.from.life { w.senders.push(x.key.clone()) } } }
+        for x in w.shard.stopped.view_linear() { if x.life == o.from.life { w.senders.push(x.key.clone()) } }
         w.wires.push_linear(move o)
     }
     loop {
@@ -305,6 +313,10 @@ priv fn world_options<K: std.Eq, A: ?Discard, M: ?Discard + std.Storable + Messa
         let .Some(j) = move next else { break }
         w.running.push(move j)
     }
+}
+
+/// Everything that could happen next.
+priv fn world_options<K: std.Eq, A: ?Discard, M: ?Discard + std.Storable + Message, J>(mut w: World<K, A, M, J>) -> Vec<Step> {
     let steps: Vec<Step> = []
     let soon = world_soon(mut w)
     let ready = w.ready.view_linear()
@@ -320,11 +332,16 @@ priv fn world_options<K: std.Eq, A: ?Discard, M: ?Discard + std.Storable + Messa
             .Pause { ns: _ } => if w.due[i] <= soon { steps.push(.Client { index: i, gone: false }) },
         }
     }
-    for i in 0..w.asked.len() { steps.push(.GiveUp { index: i }) }
+    for i in 0..w.asked.len() {
+        steps.push(.GiveUp { index: i, late: false })
+        // Its deadline and whatever is due next can come together, and the deadline can win.
+        if soon > w.now && soon < std.u64.MAX { steps.push(.GiveUp { index: i, late: true }) }
+    }
     let wires = w.wires.view_linear()
     for i in 0..wires.len() {
         let first = true
-        for j in 0..i { if wires[j].from == wires[i].from && wires[j].key == wires[i].key { first = false } }
+        // By key, as an actor that stopped and the next one at its key share a worker.
+        for j in 0..i { if w.senders[j] == w.senders[i] && wires[j].key == wires[i].key { first = false } }
         if first { steps.push(.Wire { index: i }) }
     }
     // Nobody hears about a cancelled job, so when it finishes doesn't matter.
@@ -383,13 +400,15 @@ priv fn world_act<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard +
     }
 }
 
-priv fn world_give_up<K, A: ?Discard, M: ?Discard + std.Storable, J>(mut w: World<K, A, M, J>, index: u64) {
+/// A caller stops waiting. If `late`, the clock first moves to when something is due.
+priv fn world_give_up<K, A: ?Discard, M: ?Discard + std.Storable + Message, J>(mut w: World<K, A, M, J>, index: u64, late: bool) {
+    if late { w.now = world_soon(mut w) }
     let taken = try w.asked.remove(index)
     let .Ok(q) = move taken else { return }
     let Question { client, step: _, line, hears } = move q
     std.sync.Channel.release(move hears)
     w.busy[client] = false
-    w.story.push("the caller in step ${line + 1} stops waiting")
+    w.story.push(if late { "the caller in step ${line + 1} stops waiting, ${w.now / 1_000_000} ms in" } else { "the caller in step ${line + 1} stops waiting" })
 }
 
 /// Hands callers the answers that have come in.
@@ -424,6 +443,8 @@ priv fn world_bury<K: std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>,
 
 priv fn world_carry<K: std.Eq + std.Hash + std.Clone + std.Storable + std.Show, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(mut w: World<K, A, M, J>, index: u64) {
     // `remove` keeps the rest in the order they were sent.
+    let sender = try w.senders.remove(index)
+    if sender.is_err() { return }
     let taken = try w.wires.remove(index)
     let .Ok(o) = move taken else { return }
     let Outgoing { from: _, key, msg } = move o

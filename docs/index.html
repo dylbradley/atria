@@ -175,7 +175,7 @@
       <dt>Only so many callers can wait at once.</dt><dd>Each one <a href="https://github.com/anomalyco/blood/issues/1881">holds a thread</a>. On most machines it's about 250. In a small container it can be far fewer.</dd>
       <dt>Closing time is abrupt.</dt><dd>When <code>run</code> ends, messages you already sent are handled. Timers, unfinished jobs and late messages between actors may be refused.</dd>
       <dt>Raw channels are a loophole.</dt><dd>A handler can still block on a <code>std.sync.Channel</code>. Don't.</dd>
-      <dt><code>explore</code> checks handlers only.</dt><dd>Full mailboxes are outside it. Its clock moves when a timer fires or you add a pause. The number of orders grows fast.</dd>
+      <dt><code>explore</code> checks handlers only.</dt><dd>Full mailboxes and outboxes are outside it. Its clock moves when a timer fires or you add a pause. The number of orders grows fast.</dd>
     </dl>
   </div>
 </section>
