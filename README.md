@@ -69,15 +69,15 @@ bank.tell("O-", .Donate { pints: 3 })?
 bank.ask("O-", std.time.millis(100)) { move reply => FridgeMsg.Take { pints: 2, reply } }?
 ```
 
-The whole program is [examples/bank](examples/bank/bank.blood). For something with timers, slow work
-and gossip, see the [chat rooms](examples/chat/chat.blood).
+The whole program is [examples/bank](examples/bank/bank.blood). For something you can open in
+a browser, see [the waiting room](#put-it-on-the-web).
 
 ## Install
 
 You need Blood 0.0.25.
 
 ```sh
-blood pkg add https://github.com/dylbradley/atria --tag v0.2.0 --caps Clock --caps Scheduler
+blood pkg add https://github.com/dylbradley/atria --tag v0.2.1 --caps Clock --caps Scheduler
 ```
 
 Blood packages have to ask for what they touch. atria wants the clock, for deadlines and timers, and the
@@ -147,6 +147,42 @@ The rest of that test is [here](examples/bank/bank_tests.blood).
 [Stateright](https://github.com/stateright/stateright) for Rust and
 [Lynx](https://dashbit.co/blog/model-checking-genservers-with-lynx) for Elixir did this first. You
 supply the messages and what the slow jobs return. The handlers are the ones you ship.
+
+## Put it on the web
+
+[examples/web](examples/web/web.blood) is a chat. Start it and open two tabs:
+
+```sh
+git clone https://github.com/dylbradley/atria
+cd atria
+blood run --release web.main
+```
+
+Blood's [http](https://github.com/anomalyco/blood/tree/dev/pkg/http) package answers everyone on one
+thread. Wait there and the whole site waits with you. With three requests in line that take a second each,
+the front page took 2.9 seconds. So the chat does its waiting elsewhere:
+
+- **Talking is a `tell`**, which doesn't wait.
+- **Listening is a stream.** An open page costs a socket, not a thread.
+- **Reading a room is an `ask`**, which does wait, so its route is a `BodyPlan.Worker` and runs on a few
+  threads of its own. The same three slow requests, and the front page took 1 ms.
+
+A thousand open pages on a 4-core ARM server took 14 threads and 25 MB, the same 14 as with nobody there. A
+message reached all 100 pages in its room in about 3 ms, not counting the internet.
+
+Then there's the reload button. The old page closes as the new one opens, and a simple chat tells everyone
+that Ana left while she's sitting right there. This room waits three seconds before it says so. Forget to
+call that off when she comes back, and `explore` has the story:
+
+```text
+breaks after 4 steps:
+  1. Ana opens page 1
+  2. page 1 closes
+  3. Ana opens page 2
+  4. a timer fires, 3000 ms in
+```
+
+[The test](examples/web/room_tests.blood) runs the room you'd ship. No browser, no network, no waiting.
 
 ## Where it hurts
 

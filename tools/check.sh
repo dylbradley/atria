@@ -19,6 +19,28 @@ for block in re.findall(r"```blood\n(.*?)```", open("README.md").read(), re.S):
     if flat(block) not in bank: sys.exit("FAIL: a README block isn't in examples/bank:\n" + block)
 PY
 blood run --release chat.main
+# The web example, for real: somebody opens a page, talks, reads the room back and is told the news.
+blood build web.main --release -o "${web:=$(mktemp -d)/web}" >/dev/null
+python3 - "$web" <<'PY'
+import json, signal, socket, subprocess, sys, time, urllib.request
+probe = socket.socket(); probe.bind(("127.0.0.1", 0)); port = probe.getsockname()[1]; probe.close()
+server = subprocess.Popen([sys.argv[1], str(port)], stderr=subprocess.PIPE, text=True)
+try:
+    server.stderr.readline()
+    room = f"http://127.0.0.1:{port}/rooms/lobby"
+    page = urllib.request.urlopen(room + "/live?name=Ana", timeout=5)
+    said = json.dumps({"name": "Ana", "text": "anyone O-?"}).encode()
+    urllib.request.urlopen(urllib.request.Request(room, said, {"content-type": "application/json"}), timeout=5)
+    heard = [json.loads(line[6:])["text"] for line in (page.readline() for _ in range(4)) if line.startswith(b"data: ")]
+    read = json.load(urllib.request.urlopen(room, timeout=5))
+    if heard != ["Ana came in", "anyone O-?"]: sys.exit(f"FAIL: web: the page heard {heard}")
+    if read["people"] != ["Ana"] or len(read["lines"]) != 2: sys.exit(f"FAIL: web: the room says {read}")
+    server.send_signal(signal.SIGTERM)
+    if server.wait(10) != 0: sys.exit("FAIL: web: it didn't stop cleanly")
+finally:
+    server.kill()
+print("web: a page opened, talked, read the room and heard it all live")
+PY
 blood run --release art.main | cmp - docs/heart.svg || { echo "FAIL: docs/heart.svg is out of date"; exit 1; }
 
 # refuses NAME CODE HANDLER: a room whose handler is HANDLER must be refused with CODE.

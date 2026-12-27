@@ -28,10 +28,10 @@
   <div class="intro">
     <p class="lead">Actors for <a href="https://blood-lang.org/">Blood</a>. Small things with a name, private state and a queue. One message at a time, no locks.</p>
     <p class="dim"><span class="warn">Early.</span> Blood is pre-alpha and atria is younger than Blood. Please don't run an actual blood bank on it.</p>
-    <div class="install"><code id="cmd" tabindex="0">blood pkg add https://github.com/dylbradley/atria <span>--tag v0.2.0</span> <span>--caps Clock</span> <span>--caps Scheduler</span></code><button type="button" id="copy">copy</button></div>
+    <div class="install"><code id="cmd" tabindex="0">blood pkg add https://github.com/dylbradley/atria <span>--tag v0.2.1</span> <span>--caps Clock</span> <span>--caps Scheduler</span></code><button type="button" id="copy">copy</button></div>
     <p class="dim">It needs the clock for deadlines and timers, and the scheduler for its workers. That's all it gets.</p>
     <nav aria-label="On this page">
-      <a href="#start">first actor</a><a href="#ask">asking</a><a href="#slow">slow work</a><a href="#explore">break it</a><a href="#limits">where it hurts</a><a href="https://github.com/dylbradley/atria">source</a>
+      <a href="#start">first actor</a><a href="#ask">asking</a><a href="#slow">slow work</a><a href="#explore">break it</a><a href="#web">on the web</a><a href="#limits">where it hurts</a><a href="https://github.com/dylbradley/atria">source</a>
     </nav>
   </div>
 </header>
@@ -162,6 +162,25 @@
   2. Ana takes 2, but stops waiting</code></pre>
     <p class="more"><a href="https://github.com/dylbradley/atria/blob/main/examples/bank/bank_tests.blood">The fridge's test</a></p>
     <p class="dim"><a href="https://github.com/stateright/stateright">Stateright</a> for Rust and <a href="https://dashbit.co/blog/model-checking-genservers-with-lynx">Lynx</a> for Elixir did this first. You supply the messages and what the slow jobs return. The handlers are the ones you ship.</p>
+  </div>
+</section>
+
+<section id="web">
+  <h2>Put it on the web</h2>
+  <div>
+    <p>Blood's <code>http</code> package answers everyone on one thread. Wait there and the whole site waits with you. The <a href="https://github.com/dylbradley/atria/blob/main/examples/web/web.blood">example chat</a> does its waiting elsewhere:</p>
+    <dl>
+      <dt>Talking is a <code>tell</code>.</dt><dd>It doesn't wait.</dd>
+      <dt>Listening is a stream.</dt><dd>An open page costs a socket, not a thread. A thousand of them took 14 threads and 25 MB.</dd>
+      <dt>Reading a room is an <code>ask</code>.</dt><dd>That does wait, so it gets a few threads of its own. With three slow requests in line, the front page took 1 ms. On the shared thread it took 2.9 seconds.</dd>
+    </dl>
+    <p>Reload the page, and a simple chat tells everyone you left while you're sitting right there. Forget to handle that and <code>explore</code> has the story:</p>
+<pre tabindex="0"><code>breaks after 4 steps:
+  1. Ana opens page 1
+  2. page 1 closes
+  3. Ana opens page 2
+  4. a timer fires, 3000 ms in</code></pre>
+    <p class="more"><a href="https://github.com/dylbradley/atria/blob/main/examples/web/room_tests.blood">The test for the reload button</a></p>
   </div>
 </section>
 

@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The waiting room</title>
+<link rel="icon" href="data:,">
+<style>
+:root { --ink: #e9e6e4; --dim: #98918f; --line: #2a2524; --panel: #131010; --red: #ec3a55; --fill: #d21f3c; color-scheme: dark }
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body { margin: 0; height: 100dvh; background: #090909; color: var(--ink); font: 16px/1.6 ui-monospace, Menlo, Consolas, monospace }
+main { height: 100%; max-width: 760px; margin: 0 auto; padding: 24px 20px; display: flex; flex-direction: column; gap: 16px }
+h1 { margin: 0; font-size: 19px }
+h1 span { color: var(--red) }
+p { margin: 0; color: var(--dim) }
+:focus-visible { outline: 2px solid var(--red); outline-offset: 2px }
+form { display: flex; gap: 10px }
+input { flex: 1; min-width: 0; padding: 12px 14px; font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line) }
+button { padding: 12px 20px; font: inherit; color: #fff; background: var(--fill); border: 0; cursor: pointer }
+button:hover { background: var(--red) }
+#lines { flex: 1; min-height: 0; overflow-y: auto; margin: 0; padding: 16px 0; list-style: none; border-block: 1px solid var(--line) }
+#lines li { padding: 3px 0; overflow-wrap: anywhere }
+#lines b { color: var(--red) }
+#lines .room { color: var(--dim) }
+#state { min-height: 1.6em }
+</style>
+<main>
+  <h1>The waiting room <span id="room"></span></h1>
+  <form id="join">
+    <input id="name" maxlength="24" autocomplete="off" required aria-label="Your name" placeholder="Your name">
+    <button>Take a seat</button>
+  </form>
+  <p id="people" hidden></p>
+  <ol id="lines" role="log" aria-label="Messages" tabindex="0" hidden></ol>
+  <form id="say" hidden>
+    <input id="text" maxlength="500" autocomplete="off" required aria-label="Message" placeholder="Say something">
+    <button>Send</button>
+  </form>
+  <p id="state" role="status">Open this page in two tabs. Nobody is as patient as a patient.</p>
+</main>
+<script>
+const $ = id => document.getElementById(id)
+// The part after # picks the room, so /#o-negative is a room of its own.
+const room = location.hash.slice(1).toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32) || 'lobby'
+const url = '/rooms/' + room
+let me = sessionStorage.name || ''
+let lines = []
+let loading = false, again = false
+
+$('room').textContent = '#' + room
+addEventListener('hashchange', () => location.reload())
+
+function show(people) {
+  if (people) $('people').textContent = 'Here now: ' + people.join(', ')
+  const list = $('lines')
+  const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 40
+  list.replaceChildren(...lines.map(line => {
+    const li = document.createElement('li')
+    if (line.from) {
+      const who = document.createElement('b')
+      who.textContent = line.from
+      li.append(who, ' ' + line.text)
+    } else {
+      li.className = 'room'
+      li.textContent = line.text
+    }
+    return li
+  }))
+  if (atEnd) list.scrollTop = list.scrollHeight
+}
+
+// Reads the whole room. Lines that came in live meanwhile are newer, so they go after it.
+async function load() {
+  if (loading) { again = true; return }
+  loading = true
+  try {
+    do {
+      again = false
+      lines = []
+      const answer = await fetch(url)
+      if (!answer.ok) throw new Error(await answer.text())
+      const now = await answer.json()
+      const last = now.lines.length ? now.lines.at(-1).number : 0
+      lines = now.lines.concat(lines.filter(line => line.number > last))
+      show(now.people)
+    } while (again)
+    $('state').textContent = ''
+  } catch (e) {
+    $('state').textContent = 'The room did not answer. Trying again.'
+    setTimeout(load, 1000)
+  } finally {
+    loading = false
+  }
+}
+
+function hear(line) {
+  const last = lines.length ? lines.at(-1).number : 0
+  if (loading) { lines.push(line); return }
+  if (line.number <= last) return
+  lines.push(line)
+  show()
+  // A gap means a line went missing. The room talking means someone came or went.
+  if (line.number > last + 1 || !line.from) load()
+}
+
+function enter() {
+  $('join').hidden = true
+  for (const id of ['people', 'lines', 'say']) $(id).hidden = false
+  const live = new EventSource(url + '/live?name=' + encodeURIComponent(me))
+  live.onopen = load
+  live.onmessage = event => hear(JSON.parse(event.data))
+  live.onerror = () => {
+    $('state').textContent = 'Lost the room. Looking for it.'
+    if (live.readyState === EventSource.CLOSED) setTimeout(enter, 2000)
+  }
+}
+
+$('join').onsubmit = event => {
+  event.preventDefault()
+  me = $('name').value.trim()
+  if (!me) return
+  sessionStorage.name = me
+  enter()
+  $('text').focus()
+}
+
+$('say').onsubmit = async event => {
+  event.preventDefault()
+  const text = $('text').value.trim()
+  if (!text) return
+  try {
+    const answer = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: me, text }),
+    })
+    if (!answer.ok) throw new Error(await answer.text())
+    $('text').value = ''
+    $('state').textContent = ''
+  } catch (e) {
+    $('state').textContent = 'That was not sent. Try again.'
+  }
+}
+
+if (me) enter()
+</script>
+</html>

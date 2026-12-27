@@ -86,32 +86,25 @@ test "a question that took too long to write never joins the line" (seed: u64) {
 
 test "a finished job still counts when its helper is cancelled at a full mailbox" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let inboxes: Vec<std.sync.Channel<Envelope<u64, RoomMsg>>> = Vec.new_linear()
-        inboxes.push_linear(std.sync.Channel.new(1))
-        let late: Vec<std.sync.Channel<Envelope<u64, RoomMsg>>> = Vec.new_linear()
-        late.push_linear(std.sync.Channel.unbounded())
-        let jobs: std.sync.Channel<Assigned<u64>> = std.sync.Channel.new(4)
-        let rooms = System<u64, RoomMsg, u64> { inboxes: inboxes.view_linear(), late: late.view_linear(), jobs }
+        let rooms: System<u64, RoomMsg, u64> = system_new(1, 1, 4)
         let s: Shard<u64, Room, RoomMsg, u64> = shard_new(.{}, 0)
         let pending = first_job(mut s)
-        for _ in 0..4 { let _ = jobs.try_send(Assigned { worker: 0, pending, job: 1 }) }
+        for _ in 0..4 { let _ = rooms.jobs.try_send(Assigned { worker: 0, pending, job: 1 }) }
         let _ = try rooms.tell(2, .Kick)
         scope {
             let helper = fork { rooms.work() { move ms => nap(ms) } }
             wait(10)
             std.tasks.Task.cancel(move helper)
         }
-        let result = late.view_linear()[0].try_recv()
+        let result = rooms.late.view_linear()[0].try_recv()
         match move result {
             .Ok(e) => accept(mut s, move e),
             .Err(_) => (),
         }
         let still_waiting = shard_wants(s, pending)
-        let not_begun = jobs.len()
+        let not_begun = rooms.jobs.len()
         let _ = shard_close(move s)
-        std.sync.Channel.release(move jobs)
-        Vec.drain_with(move inboxes) { move ch => std.sync.Channel.close_drain(move ch) { move e => envelope_refuse(move e) } }
-        Vec.drain_with(move late) { move ch => std.sync.Channel.close_drain(move ch) { move e => envelope_refuse(move e) } }
+        system_release(move rooms)
         assert !still_waiting
         assert not_begun == 3
     }
@@ -120,28 +113,21 @@ test "a finished job still counts when its helper is cancelled at a full mailbox
 // No worker runs here, so the test can look in the mailbox itself.
 test "a caller cancelled in line is told the truth: its question never runs" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let inboxes: Vec<std.sync.Channel<Envelope<u64, RoomMsg>>> = Vec.new_linear()
-        inboxes.push_linear(std.sync.Channel.new(4))
-        let late: Vec<std.sync.Channel<Envelope<u64, RoomMsg>>> = Vec.new_linear()
-        late.push_linear(std.sync.Channel.unbounded())
-        let jobs: std.sync.Channel<Assigned<u64>> = std.sync.Channel.new(1)
-        let rooms = System<u64, RoomMsg, u64> { inboxes: inboxes.view_linear(), late: late.view_linear(), jobs }
+        let rooms: System<u64, RoomMsg, u64> = system_new(1, 4, 1)
         scope {
             let asker = fork { ask_quickly(rooms) }
             wait(1)
             std.tasks.Task.cancel(move asker)
         }
         let shard: Shard<u64, Room, RoomMsg, u64> = shard_new(.{}, 0)
-        let queued = inboxes.view_linear()[0].try_recv()
+        let queued = rooms.inboxes.view_linear()[0].try_recv()
         match move queued {
             .Ok(e) => accept(mut shard, move e),
             .Err(_) => (),
         }
         // An actor exists only if a handler was about to run.
         assert shard_close(move shard) == 0
-        std.sync.Channel.release(move jobs)
-        Vec.drain_with(move inboxes) { move ch => std.sync.Channel.close_drain(move ch) { move e => envelope_refuse(move e) } }
-        Vec.drain_with(move late) { move ch => std.sync.Channel.close_drain(move ch) { move e => envelope_refuse(move e) } }
+        system_release(move rooms)
     }
 }
 

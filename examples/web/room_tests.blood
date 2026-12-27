@@ -1,0 +1,70 @@
+namespace web
+
+fn sent(move p: Publish) -> RoomMsg { .Sent }
+
+fn open(visit: u64) -> Option<atria.Event<str, RoomMsg>> {
+    .Some(atria.Event.tell("lobby", "Ana opens page $visit", RoomMsg.Open { visit, name: "Ana" }))
+}
+
+fn close(visit: u64) -> Option<atria.Event<str, RoomMsg>> {
+    .Some(atria.Event.tell("lobby", "page $visit closes", RoomMsg.Close { visit }))
+}
+
+/// Ana reloads the page and closes the new one too. The server may hear about the new page before it
+/// hears that the old one is gone.
+fn reload(client: u64, step: u64) -> Option<atria.Event<str, RoomMsg>> {
+    match (client, step) {
+        (0, 0) => open(1),
+        (0, 1) => close(1),
+        (1, 0) => open(2),
+        (1, 1) => close(2),
+        _ => .None,
+    }
+}
+
+/// Whether the last thing the room said about `name` is that they left.
+fn said_left(room: Room, name: str) -> bool {
+    let left = false
+    for line in room.lines {
+        if line.from != "" { continue }
+        if line.text == "$name left" { left = true }
+        if line.text == "$name came in" { left = false }
+    }
+    left
+}
+
+test "nobody is said to have left while they have a page open" {
+    let r = atria.explore<Room, str, RoomMsg, Publish>(atria.Limits { steps: 16 }, 2, reload, sent) { now =>
+        now.all { _, room => !(room_has(room, "Ana") && said_left(room, "Ana")) }
+    }
+    assert r.is_proved()
+}
+
+/// Ana leaves for good while Ben, who has no page open, tries to talk.
+fn goodbye(client: u64, step: u64) -> Option<atria.Event<str, RoomMsg>> {
+    match (client, step) {
+        (0, 0) => open(1),
+        (0, 1) => .Some(atria.Event.tell("lobby", "Ana says hi", RoomMsg.Say { name: "Ana", text: "hi" })),
+        (0, 2) => close(1),
+        (1, 0) => .Some(atria.Event.tell("lobby", "Ben says boo", RoomMsg.Say { name: "Ben", text: "boo" })),
+        _ => .None,
+    }
+}
+
+test "only visitors are heard, and lines are numbered without gaps" {
+    let r = atria.explore<Room, str, RoomMsg, Publish>(atria.Limits { steps: 16 }, 2, goodbye, sent) { now =>
+        now.all { _, room =>
+            let fine = true
+            for i in 0..room.lines.len() { if room.lines[i].number != i + 1 || room.lines[i].from == "Ben" { fine = false } }
+            fine
+        }
+    }
+    assert r.is_proved()
+}
+
+test "an empty room is forgotten once its last visitor has been gone a while" {
+    let r = atria.explore<Room, str, RoomMsg, Publish>(atria.Limits { steps: 16 }, 1, goodbye, sent) { now =>
+        now.count { _, room => room.visits.len() == 0 && room.leavers.len() == 0 } == 0
+    }
+    assert r.is_proved()
+}

@@ -204,11 +204,7 @@ fn ask_quickly(rooms: System<u64, RoomMsg, u64>) -> Result<u64, Error> needs { s
 test "a full mailbox: tell says so, ask gives up on time" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         // No worker drains this mailbox.
-        let inboxes: Vec<std.sync.Channel<Envelope<u64, RoomMsg>>> = Vec.new_linear()
-        inboxes.push_linear(std.sync.Channel.new(1))
-        let jobs: std.sync.Channel<Assigned<u64>> = std.sync.Channel.new(1)
-        let late: Vec<std.sync.Channel<Envelope<u64, RoomMsg>>> = Vec.new_linear()
-        let rooms = System<u64, RoomMsg, u64> { inboxes: inboxes.view_linear(), late: late.view_linear(), jobs }
+        let rooms: System<u64, RoomMsg, u64> = system_new(1, 1, 1)
         let start = std.sys.Clock.now()
         assert ask_quickly(rooms) == .Err(.Expired)
         assert elapsed_ms(start) == 5
@@ -216,9 +212,7 @@ test "a full mailbox: tell says so, ask gives up on time" (seed: u64) {
         assert told is .Err(.Full)
         assert ask_quickly(rooms) == .Err(.Full)
         assert elapsed_ms(start) == 10
-        std.sync.Channel.release(move jobs)
-        Vec.drain_with(move late) { move ch => std.sync.Channel.close_drain(move ch) { move e => envelope_refuse(move e) } }
-        Vec.drain_with(move inboxes) { move ch => std.sync.Channel.close_drain(move ch) { move e => envelope_refuse(move e) } }
+        system_release(move rooms)
     }
 }
 

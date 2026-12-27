@@ -1,0 +1,178 @@
+/// Chat rooms in a browser. Run it from the top folder of the repository, then open two tabs:
+///
+/// ```sh
+/// blood run --release web.main            # http://localhost:8080
+/// blood run --release web.main -- 9000    # or another port
+/// ```
+///
+/// One thread serves every connection, so nothing on it may wait for long:
+///
+/// - An open page is a stream in [[http.SseHub]]. It costs a socket, not a thread.
+/// - Saying something is a `tell`, which never waits.
+/// - Reading a room is an `ask`, which does. Its route is a `BodyPlan.Worker`, so it runs on a few
+///   threads of its own and the rest of the server carries on.
+namespace web
+
+priv const HOME: u32 = 1
+priv const LIVE: u32 = 2
+priv const SAY: u32 = 3
+priv const READ: u32 = 4
+
+/// Everything that is answered on the server's own thread.
+layer Front(rooms: atria.System<str, RoomMsg, Publish>, page: str): http.Exchange needs { http.SseHub, std.sys.Clock } {
+    /// Which room each open page is in.
+    let pages: std.sync.Mutex<Map<u64, str>> = std.sync.Mutex.new(Map.new())
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/", HOME, .Discard)?
+        b.add_with_plan(.Get, "/rooms/{room}/live", LIVE, .Discard)?
+        b.add_with_plan(.Post, "/rooms/{room}", SAY, .Buffer { max_bytes: .Some(4096) })?
+        b.add_with_plan(.Get, "/rooms/{room}", READ, .Worker {})?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(answer) { return .Reply(answer) }
+        if meta.route_id == HOME { return .Reply(http.Response.text(200, page.clone()).with_content_type("text/html; charset=utf-8")) }
+        let .Some(room) = room_of(req) else { return bad("a room is up to 32 letters, digits and dashes") }
+        if meta.route_id == SAY { return say(rooms, move room, req) }
+        // Reading is for `Back`.
+        if meta.route_id != LIVE { return busy() }
+
+        let .Some(name) = visitor(req) else { return bad("say who you are: ?name=ana") }
+        // First the stream, then the room. The other way round, a line could fall in between.
+        if !http.SseHub.subscribe(meta.conn_id, room) { return busy() }
+        let opened = try rooms.tell(room.clone(), .Open { visit: meta.request_id, name })
+        if opened.is_err() {
+            http.SseHub.unsubscribe_all(meta.conn_id)
+            return busy()
+        }
+        pages.with { mut p => { let _ = p.put(meta.request_id, room) } }
+        .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15_000 } }
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        let left = pages.with { mut p => p.remove(meta.request_id) }
+        // Worth a short wait if the mailbox is full: lose this and they stay in the room for good.
+        if move left is .Some(room) {
+            let told = try rooms.tell_within(room, std.time.millis(100), .Close { visit: meta.request_id })
+            if told.is_err() { return }
+        }
+    }
+}
+
+/// Everything that waits.
+layer Back(rooms: atria.System<str, RoomMsg, Publish>): http.WorkerHandler needs { std.sys.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let .Some(room) = room_of(req) else { return bad("a room is up to 32 letters, digits and dashes") }
+        let view = try rooms.ask(room, std.time.millis(1_000)) { move reply => RoomMsg.Read { reply } }
+        match view {
+            .Ok(v) => .Reply(http.Response.json(200, v)),
+            // Nobody has opened it.
+            .Err(.Unavailable) => .Reply(http.Response.json(200, View { people: [], lines: [] })),
+            .Err(_) => busy(),
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct Said { name: str, text: str }
+
+fn say(rooms: atria.System<str, RoomMsg, Publish>, move room: str, req: http.Request) -> http.Outcome {
+    // A page on another site can't send this type without asking us first.
+    if req.header("content-type") != .Some("application/json") { return bad("send JSON") }
+    let said = try req.json<Said>()
+    let .Ok(Said { name, text }) = move said else { return bad("send a name and some text") }
+    if !is_name(name) || !is_text(text, 500) { return bad("send a name and up to 500 characters") }
+    let told = try rooms.tell(room, .Say { name, text })
+    if told.is_ok() { .Reply(http.Response.empty(202)) } else { busy() }
+}
+
+fn bad(why: str) -> http.Outcome { .Reply(http.Response.text(400, "$why\n")) }
+
+fn busy() -> http.Outcome { .Reply(http.Response.text(503, "too busy, try again\n")) }
+
+fn room_of(req: http.Request) -> Option<str> {
+    let room = req.param(0) ?? return .None
+    if room.len() == 0 || room.len() > 32 { return .None }
+    for c in room.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return .None }
+    }
+    .Some(room)
+}
+
+fn visitor(req: http.Request) -> Option<str> {
+    let raw = (try std.bytes.to_str(req.query())).ok() ?? return .None
+    let pairs = (try http.parse_query_pairs(raw)).ok() ?? return .None
+    for (key, value) in pairs { if key == "name" && is_name(value) { return .Some(value.clone()) } }
+    .None
+}
+
+fn is_name(name: str) -> bool { is_text(name, 24) }
+
+/// Something to read, and no longer than `most` characters.
+fn is_text(text: str, most: u64) -> bool {
+    let shown = false
+    let count: u64 = 0
+    for c in text.chars() {
+        if c < ' ' { return false }
+        if c != ' ' { shown = true }
+        count += 1
+    }
+    shown && count <= most
+}
+
+/// Sends a line to every page open on its room.
+fn publish(move p: Publish) -> RoomMsg needs { http.SseHub } {
+    let _ = http.SseHub.publish(p.room, http.SseFrame { data: std.json.encode(p.line) })
+    .Sent
+}
+
+/// Serves `rooms` on `port` until Ctrl-C. Returns the program's exit status.
+fn serve(rooms: atria.System<str, RoomMsg, Publish>, signals: std.sys.SignalWatcher, port: u16, page: str) -> u8
+    needs { std.tasks.Tasks, http.SseHub, http.Ticker, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+    try {
+        let pool = http.WorkerPool.new(http.WorkerConfig { workers: 4 })?
+        defer pool.release()
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { port })?
+        defer handle.release()
+        std.sys.Stdio.eprintln("http://localhost:$port")
+        provide { Back(rooms), Front(rooms, page), http.WorkerLane.FromPool(pool) } {
+            scope {
+                let readers = fork { pool.run() }
+                let senders = fork { std.tasks.for_n_bounded(2, 2) { _ => rooms.work() { move p => publish(move p) } } }
+                defer {
+                    pool.close()
+                    std.tasks.Task.join_ok(move readers)
+                    std.tasks.Task.cancel(move senders)
+                }
+                server.run_on_signals(signals)?
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("web: $kind $path")
+            1
+        }
+        http.WorkerLimitExceeded { limit, .. } => {
+            std.sys.Stdio.eprintln("web: this machine allows only $limit workers")
+            1
+        }
+        _ => {
+            std.sys.Stdio.eprintln("web: two routes clash")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.Memory(.{}), http.Ticker.None, http.PipeLane.None } {
+        let args = std.os.args()
+        let port = if args.len() > 0 { (try std.num.parse_u16(args[0])).ok() ?? 8080 } else { 8080 }
+        let page = std.sys.Fs.read_text("examples/web/page.html")?
+        // Before `run`: threads that already exist would still die of Ctrl-C.
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        atria.run<Room, str, RoomMsg, Publish, u8>(.{}) { rooms => serve(rooms, signals, port, page) }
+    }
+}
