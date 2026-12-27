@@ -21,6 +21,7 @@ h1 img{width:100%;height:auto}
 .install{display:flex;align-items:center;margin:28px 0 12px;background:var(--panel);border-left:3px solid var(--fill)}
 .install code{flex:1;min-width:0;padding:14px 18px;overflow-wrap:anywhere}
 button{font:inherit;color:var(--ink);background:none;border:0;cursor:pointer}
+.install span{white-space:nowrap}
 #hold:not([hidden]){display:block;position:relative;margin:-24px 0 0 auto;padding:4px 0;color:var(--dim);font-size:14px}
 #hold:hover{color:var(--ink)}
 @media (prefers-reduced-motion:reduce){#hold:not([hidden]){display:none}}
