@@ -171,7 +171,7 @@
     <p>Blood's <code>http</code> package answers everyone on one thread. Wait there and the whole site waits with you. The <a href="https://github.com/dylbradley/atria/blob/main/examples/web/web.blood">example chat</a> does its waiting elsewhere:</p>
     <dl>
       <dt>Coming and going is a <code>tell</code>.</dt><dd>It doesn't wait.</dd>
-      <dt>Listening is a stream.</dt><dd>An open page costs a socket, not a thread. A thousand of them took 15 threads and 25 MB.</dd>
+      <dt>Listening is a stream.</dt><dd>An open page costs a socket, not a thread. A thousand of them took about 15 threads and 25 MB.</dd>
       <dt>Talking and reading are an <code>ask</code>.</dt><dd>That does wait, so they get a few threads of their own. With three slow requests in line, the front page took 1 ms. On the shared thread it took 2.9 seconds.</dd>
     </dl>
     <p>Reload the page, and a simple chat tells everyone you left while you're sitting right there. Forget to handle that and <code>explore</code> has the story:</p>
@@ -194,7 +194,7 @@
       <dt>Only so many callers can wait at once.</dt><dd>Each one <a href="https://github.com/anomalyco/blood/issues/1881">holds a thread</a>. On most machines it's about 250. In a small container it can be far fewer.</dd>
       <dt>Closing time is abrupt.</dt><dd>When <code>run</code> ends, messages you already sent are handled. Timers, unfinished jobs and late messages between actors may be refused.</dd>
       <dt>Raw channels are a loophole.</dt><dd>A handler can still block on a <code>std.sync.Channel</code>. Don't.</dd>
-      <dt><code>explore</code> checks handlers only.</dt><dd>Full mailboxes and outboxes are outside it. Its clock moves when a timer fires or you add a pause. The number of orders grows fast.</dd>
+      <dt><code>explore</code> checks handlers only.</dt><dd>Full mailboxes and outboxes are outside it. Its clock moves when a timer fires, when you add a pause, or when a caller gives up just as one of those is due. The number of orders grows fast.</dd>
     </dl>
   </div>
 </section>

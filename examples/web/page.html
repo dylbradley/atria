@@ -47,7 +47,7 @@ const url = '/rooms/' + room
 let me = sessionStorage.name || ''
 // The room as last read, and what was heard live while reading it.
 let life = 0, lines = [], early = []
-let loading = false, again = false, retry = 0
+let loading = false, again = false
 
 $('room').textContent = '#' + room
 addEventListener('hashchange', () => location.reload())
@@ -71,28 +71,30 @@ function show(people) {
   if (atEnd) list.scrollTop = list.scrollHeight
 }
 
-// Reads the whole room. Whatever was published before the answer is in it.
+const get = how => fetch(url, { signal: AbortSignal.timeout(5000), ...how })
+
+// Reads the whole room, however often it takes. Whatever was published before the answer is in it.
 async function load() {
-  if (loading) { again = true; return }
+  again = true
+  if (loading) return
   loading = true
-  try {
-    do {
-      again = false
-      const answer = await fetch(url)
-      if (!answer.ok) throw new Error(await answer.text())
+  while (again) {
+    again = false
+    try {
+      const answer = await get()
+      if (!answer.ok) throw new Error(answer.status)
       const now = await answer.json()
       life = now.life
       lines = now.lines
       show(now.people)
-    } while (again)
-    $('trouble').textContent = ''
-  } catch (e) {
-    $('trouble').textContent = 'The room did not answer. Trying again.'
-    clearTimeout(retry)
-    retry = setTimeout(load, 1000)
-  } finally {
-    loading = false
+      $('trouble').textContent = ''
+    } catch (e) {
+      $('trouble').textContent = 'The room did not answer. Trying again.'
+      await new Promise(wake => setTimeout(wake, 1000))
+      again = true
+    }
   }
+  loading = false
   const news = early
   early = []
   news.forEach(hear)
@@ -135,20 +137,23 @@ $('join').onsubmit = event => {
 let sending = false
 $('say').onsubmit = async event => {
   event.preventDefault()
-  const text = $('text').value.trim()
+  const typed = $('text').value, text = typed.trim()
   if (!text || sending) return
   sending = true
   try {
-    const answer = await fetch(url, {
+    const answer = await get({
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name: me, text }),
     })
     // Leave alone what was typed in the meantime.
-    if (answer.ok && $('text').value.trim() === text) $('text').value = ''
-    $('state').textContent = answer.ok ? '' : 'Not sent: ' + await answer.text()
+    if (answer.ok && $('text').value === typed) $('text').value = ''
+    // The room turned it down, or never got it. After anything else, it may be out there.
+    if (answer.ok) $('state').textContent = ''
+    else if (answer.status < 500 || answer.status === 503) $('state').textContent = 'Not sent: ' + await answer.text()
+    else throw new Error(answer.status)
   } catch (e) {
-    $('state').textContent = 'The server did not answer. That may or may not have been sent.'
+    $('state').textContent = 'No answer in time. It may or may not have been sent.'
   } finally {
     sending = false
   }

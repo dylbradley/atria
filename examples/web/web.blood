@@ -22,8 +22,8 @@ priv const READ: u32 = 4
 /// A page that closed.
 priv struct Departure { room: str, visit: u64 }
 
-/// Everything that is answered on the server's own thread.
-layer Front(rooms: atria.System<str, RoomMsg, Publish>, departures: std.sync.Channel<Departure>, page: str): http.Exchange needs { http.SseHub } {
+/// Everything that is answered on the server's own thread. Visits are numbered from `first`.
+layer Front(rooms: atria.System<str, RoomMsg, Publish>, departures: std.sync.Channel<Departure>, page: str, first: u64): http.Exchange needs { http.SseHub } {
     /// Which room each open page is in.
     let pages: std.sync.Mutex<Map<u64, str>> = std.sync.Mutex.new(Map.new())
 
@@ -45,7 +45,7 @@ layer Front(rooms: atria.System<str, RoomMsg, Publish>, departures: std.sync.Cha
         let .Some(name) = visitor(req) else { return bad("say who you are: ?name=ana") }
         // First the stream, then the room. The other way round, a line could fall in between.
         if !http.SseHub.subscribe(meta.conn_id, room) { return busy() }
-        let opened = try rooms.tell(room.clone(), .Open { visit: meta.request_id, name })
+        let opened = try rooms.tell(room.clone(), .Open { visit: first + meta.request_id, name })
         if opened.is_err() {
             http.SseHub.unsubscribe_all(meta.conn_id)
             return busy()
@@ -57,7 +57,7 @@ layer Front(rooms: atria.System<str, RoomMsg, Publish>, departures: std.sync.Cha
     fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
         let left = pages.with { mut p => p.remove(meta.request_id) }
         // There is no limit on this channel, so it fails only once the server has stopped.
-        if move left is .Some(room) { let _ = departures.try_send(Departure { room, visit: meta.request_id }) }
+        if move left is .Some(room) { let _ = departures.try_send(Departure { room, visit: first + meta.request_id }) }
     }
 }
 
@@ -161,7 +161,10 @@ fn serve(rooms: atria.System<str, RoomMsg, Publish>, signals: std.sys.SignalWatc
         std.sys.Stdio.eprintln("http://localhost:$port")
         let departures: std.sync.Channel<Departure> = std.sync.Channel.unbounded()
         defer std.sync.Channel.release(move departures)
-        provide { Back(rooms), Front(rooms, departures, page), http.WorkerLane.FromPool(pool) } {
+        // Requests are counted from 1 each time the server starts. A page can outlive that, so begin where no
+        // earlier run got to: a thousand for every millisecond since 1970, which JavaScript still counts exactly.
+        let first = (std.sys.Clock.wall().ns / 1_000_000 * 1_000).to_u64()
+        provide { Back(rooms), Front(rooms, departures, page, first), http.WorkerLane.FromPool(pool) } {
             scope {
                 let readers = fork { pool.run() }
                 let senders = fork { std.tasks.for_n_bounded(2, 2) { _ => rooms.work() { move p => publish(move p) } } }

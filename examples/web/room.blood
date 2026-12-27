@@ -6,12 +6,12 @@ namespace web
 @derive(Eq, Show, std.Json)
 pub struct Line { number: u64, from: str, text: str }
 
-/// What a page shows. `life` tells this room from an earlier one of the same name.
+/// What a page shows. `life` tells this room from any earlier one of the same name.
 @derive(Eq, Show, std.Json)
 pub struct View { life: u64, people: Vec<str>, lines: Vec<Line> }
 
 pub linear enum RoomMsg {
-    /// A page opened. `visit` is larger for every new page.
+    /// A page opened. `visit` is larger for every new page, also after a restart.
     Open { visit: u64, name: str },
     /// That page closed.
     Close { visit: u64 },

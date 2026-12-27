@@ -167,7 +167,7 @@ the front page took 2.9 seconds. So the chat does its waiting elsewhere:
 - **Talking and reading are an `ask`**, which does wait, so their routes are a `BodyPlan.Worker` and run on
   a few threads of their own. The same three slow requests, and the front page took 1 ms.
 
-A thousand open pages on a 4-core ARM server took 15 threads and 25 MB, the same 15 as with nobody there. A
+A thousand open pages on a 4-core ARM server took about 15 threads and 25 MB, no more threads than with nobody there. A
 message reached all 100 pages in its room in about 3 ms, not counting the internet.
 
 Then there's the reload button. The old page closes as the new one opens, and a simple chat tells everyone
@@ -201,8 +201,9 @@ breaks after 4 steps:
 - **Raw channels are a loophole.** Blood doesn't track waiting on a `std.sync.Channel`, so a handler can
   still block on one. Don't.
 - **`explore` checks your handlers only**, and only what your script does. Full mailboxes and outboxes are
-  outside it. Its clock moves when a timer fires or you add a pause, so a bug that needs an hour needs an
-  hour's pause. The number of orders grows fast. Keep the stories short.
+  outside it. Its clock moves when a timer fires, when you add a pause, or when a caller gives up just as
+  one of those is due. So a bug that needs an hour needs an hour's pause. The number of orders grows fast.
+  Keep the stories short.
 
 ## About that heart
 

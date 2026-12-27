@@ -1,6 +1,16 @@
 namespace web
 
-fn sent(move p: Publish) -> RoomMsg { .Sent }
+/// Where page 1 opens the room, every line should carry that number.
+fn sent(move p: Publish) -> RoomMsg {
+    assert p.room == "lobby" && p.life == 1
+    .Sent
+}
+
+/// Where either page may be first.
+fn sent_by_either(move p: Publish) -> RoomMsg {
+    assert p.room == "lobby" && (p.life == 1 || p.life == 2)
+    .Sent
+}
 
 fn open(visit: u64) -> Option<atria.Event<str, RoomMsg>> {
     .Some(atria.Event.tell("lobby", "Ana opens page $visit", RoomMsg.Open { visit, name: "Ana" }))
@@ -38,15 +48,28 @@ fn is_announced(room: Room, name: str) -> bool {
 }
 
 test "nobody is said to have left while they have a page open" {
-    let r = atria.explore<Room, str, RoomMsg, Publish>(atria.Limits { steps: 16 }, 2, reload, sent) { now =>
+    let r = atria.explore<Room, str, RoomMsg, Publish>(atria.Limits { steps: 16 }, 2, reload, sent_by_either) { now =>
         now.all { _, room => !room_has(room, "Ana") || is_announced(room, "Ana") }
+    }
+    assert r.is_proved()
+}
+
+test "the room knows exactly which pages are open, also two of one person" {
+    let r = atria.explore<Room, str, RoomMsg, Publish>(atria.Limits { steps: 16 }, 2, reload, sent_by_either) { now =>
+        // Each client opens its page in its first step and closes it in its second.
+        let open: u64 = 0
+        for c in 0..2 { if now.done(c) == 1 { open += 1 } }
+        let known = now.all { _, room =>
+            room.visits.len() == open && room.visits.all({ v => v.name == "Ana" && now.done(v.id - 1) == 1 })
+        }
+        known && (open == 0 || now.count { _, _ => true } == 1)
     }
     assert r.is_proved()
 }
 
 // A page reads the list again only when the room says something, so the two have to agree.
 test "the list of people is always what the room has said" {
-    let r = atria.explore<Room, str, RoomMsg, Publish>(atria.Limits { steps: 16 }, 2, reload, sent) { now =>
+    let r = atria.explore<Room, str, RoomMsg, Publish>(atria.Limits { steps: 16 }, 2, reload, sent_by_either) { now =>
         now.all { _, room => room_people(room) == (if is_announced(room, "Ana") { ["Ana"] } else { [] }) }
     }
     assert r.is_proved()
@@ -79,11 +102,44 @@ test "visitors are heard once, strangers never, and everyone is told which" {
     assert r.is_proved()
 }
 
-test "a room is forgotten once its last visitor has been gone a while, and no sooner" {
-    let r = atria.explore<Room, str, RoomMsg, Publish>(atria.Limits { steps: 16 }, 1, goodbye, sent) { now =>
+/// Ana comes in and talks, Ben talks from the street, Ana reads the room. One after the other.
+fn chat(client: u64, step: u64) -> Option<atria.Event<str, RoomMsg>> {
+    match step {
+        0 => open(1),
+        1 => talk("Ana", "hi"),
+        2 => talk("Ben", "boo"),
+        3 => .Some(atria.Event.ask("lobby", "Ana reads") { move reply => RoomMsg.Read { reply } }),
+        _ => .None,
+    }
+}
+
+test "the room answers what it should, and reads back what was said" {
+    let all = View { life: 1, people: ["Ana"], lines: [
+        Line { number: 1, from: "", text: "Ana came in" },
+        Line { number: 2, from: "Ana", text: "hi" },
+    ] }
+    let r = atria.explore<Room, str, RoomMsg, Publish>(atria.Limits { steps: 16 }, 1, chat, sent) { now =>
+        now.answers.all({ a => a.said == .Some(if a.step == 1 { "true" } else if a.step == 2 { "false" } else { "$all" }) })
+    }
+    assert r.is_proved()
+}
+
+/// Two people come and go.
+fn farewell(client: u64, step: u64) -> Option<atria.Event<str, RoomMsg>> {
+    match step {
+        0 => open(1),
+        1 => .Some(atria.Event.tell("lobby", "Ben opens page 2", RoomMsg.Open { visit: 2, name: "Ben" })),
+        2 => close(1),
+        3 => close(2),
+        _ => .None,
+    }
+}
+
+test "a room is forgotten once everyone has been gone a while, and no sooner" {
+    let r = atria.explore<Room, str, RoomMsg, Publish>(atria.Limits { steps: 16 }, 1, farewell, sent) { now =>
         now.done(0) == 0 || now.count { _, _ => true } == 1
     }
-    assert r.to_str() == "breaks after 4 steps:\n  1. Ana opens page 1\n  2. Ana says hi -> true\n  3. page 1 closes\n  4. a timer fires, 3000 ms in"
+    assert r.to_str() == "breaks after 6 steps:\n  1. Ana opens page 1\n  2. Ben opens page 2\n  3. page 1 closes\n  4. page 2 closes\n  5. a timer fires, 3000 ms in\n  6. a timer fires, 3000 ms in"
 }
 
 /// Ana comes and goes. Ben comes in and stays.
@@ -97,7 +153,7 @@ fn stays(client: u64, step: u64) -> Option<atria.Event<str, RoomMsg>> {
 }
 
 test "a room isn't forgotten while somebody is still in it" {
-    let r = atria.explore<Room, str, RoomMsg, Publish>(atria.Limits { steps: 16 }, 2, stays, sent) { now =>
+    let r = atria.explore<Room, str, RoomMsg, Publish>(atria.Limits { steps: 16 }, 2, stays, sent_by_either) { now =>
         now.done(1) == 0 || now.count { _, room => room_has(room, "Ben") } == 1
     }
     assert r.is_proved()
