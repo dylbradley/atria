@@ -45,11 +45,13 @@ pub fn no_work<M: ?Discard>(move w: NoWork) -> M {
 pub enum Error {
     /// The worker's mailbox was full. For [[System.ask]], it stayed full until the deadline.
     Full,
-    /// The system is stopping, or [[Actor.create]] returned `.None`.
+    /// The system is stopping, [[Actor.create]] returned `.None`, or the caller was cancelled while the
+    /// message was still queued. It will never be handled.
     Unavailable,
     /// The deadline passed while the message was still queued. It will never be handled.
     Expired,
-    /// The deadline passed after the handler took the message. It may have changed the actor.
+    /// The deadline passed, or the caller was cancelled, after the handler took the message. It may have
+    /// changed the actor.
     Timeout,
     /// The handler took the message and gave up on the reply.
     Refused,

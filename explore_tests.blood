@@ -159,7 +159,7 @@ test "a caller can be gone by the time a late answer comes" {
 
 test "an actor that stops refuses its callers, and the rule sees it" {
     let r = explore<Seat, str, SeatMsg, NoWork>(.{}, 2, { c, n => hold_then(c, n, false) }, no_work) { s =>
-        let refused = Answer { client: 0, step: 0, said: .None }
+        let refused = Answer { client: 0, step: 0, said: .None, at: 2 }
         s.answers.len() == 0 || s.answers[0] != refused
     }
     assert r.to_str() == "breaks after 2 steps:\n  1. Ana holds\n  2. Ben leaves (step 1 -> refused)"
@@ -249,4 +249,127 @@ test "nothing is proved about a handler that reads a clock that never moved" {
     let r = explore<Clocked, u64, LastMsg, NoWork>(.{}, 1, { _, n => if n == 0 { Option.Some(Event.tell(1, "go", LastMsg.Go)) } else { .None } }, no_work) { _ => true }
     assert !r.is_proved()
     assert r.frozen
+}
+
+test "a clock that never moved is reported even when the search was cut short" {
+    let r = explore<Clocked, u64, LastMsg, NoWork>(Limits { steps: 1 }, 1, { _, n => if n < 2 { Option.Some(Event.tell(1, "go", LastMsg.Go)) } else { .None } }, no_work) { _ => true }
+    assert !r.complete
+    assert r.frozen
+}
+
+test "a clock that never moved is reported when the orders run out" {
+    let r = explore<Clocked, u64, LastMsg, NoWork>(Limits { orders: 1 }, 1, { _, n => if n < 2 { Option.Some(Event.tell(1, "go", LastMsg.Go)) } else { .None } }, no_work) { _ => true }
+    assert !r.complete
+    assert r.frozen
+}
+
+@derive(Copy)
+enum PostMsg { Go, Letter { number: u64 } }
+
+impl Message for PostMsg { fn refuse(move m: PostMsg) {} }
+
+/// Office 1 sends letters 1 and 2 to house 2, then letter 3 to house 3.
+@derive(Copy)
+struct Post { last: u64, in_order: bool }
+
+impl Actor<u64, PostMsg, NoWork> for Post {
+    fn create(key: u64, first: PostMsg) -> Option<Post> { .Some(Post { last: 0, in_order: true }) }
+    fn handle(mut me: Post, mut ctx: Context<u64, PostMsg, NoWork>, move msg: PostMsg) {
+        match move msg {
+            .Go => {
+                ctx.tell(2, .Letter { number: 1 }) ?? ()
+                ctx.tell(2, .Letter { number: 2 }) ?? ()
+                ctx.tell(3, .Letter { number: 3 }) ?? ()
+            }
+            .Letter { number } => {
+                if number < me.last { me.in_order = false }
+                me.last = number
+            }
+        }
+    }
+    fn close(move me: Post) {}
+}
+
+fn send_post(step: u64) -> Option<Event<u64, PostMsg>> { if step == 0 { .Some(Event.tell(1, "go", PostMsg.Go)) } else { .None } }
+
+test "messages from one actor to another stay in order" {
+    let r = explore<Post, u64, PostMsg, NoWork>(.{}, 1, { _, n => send_post(n) }, no_work) { s => s.all { _, p => p.in_order } }
+    assert r.is_proved()
+}
+
+test "messages from one actor to two others arrive in any order" {
+    let r = explore<Post, u64, PostMsg, NoWork>(.{}, 1, { _, n => send_post(n) }, no_work) { s =>
+        s.count { k, _ => k == 3 } == 0 || s.count { k, _ => k == 2 } == 1
+    }
+    assert r.to_str() == "breaks after 2 steps:\n  1. go\n  2. 3 hears from another actor"
+}
+
+// A client that asked does nothing else until it hears back or gives up, as with `System.ask`.
+
+test "one client can't have two questions open" {
+    // A table answers the first player when the second arrives. Alone, a player has to give up first.
+    let r = explore<Table, str, TableMsg, NoWork>(.{}, 1, { _, n =>
+        if n > 1 { .None } else { .Some(Event.ask("chess", "ask ${n + 1}") { move reply => TableMsg.Play { who: n + 1, reply } }) }
+    }, no_work) { s => s.answers.len() < 2 }
+    assert r.is_proved()
+}
+
+linear enum DeskMsg { Request { reply: Reply<bool> }, Answer { reply: Reply<bool> }, Use }
+
+impl Message for DeskMsg {
+    fn refuse(move m: DeskMsg) {
+        match move m { .Request { reply } => reply.refuse(), .Answer { reply } => reply.refuse(), .Use => () }
+    }
+}
+
+/// Desk 1 answers after 10 ms. Desk 2 never does.
+linear struct Desk { key: u64, asked: u64, held: Option<Reply<bool>>, used_after: u64 }
+
+impl Actor<u64, DeskMsg, NoWork> for Desk {
+    fn create(key: u64, first: DeskMsg) -> Option<Desk> { .Some(Desk { key, asked: 0, held: .None, used_after: 0 }) }
+    fn handle(mut me: Desk, mut ctx: Context<u64, DeskMsg, NoWork>, move msg: DeskMsg) {
+        match move msg {
+            .Request { reply } => {
+                me.asked = ctx.now()
+                if me.key == 1 { let _ = ctx.after(std.time.millis(10), .Answer { reply }) } else {
+                    let was = std.mem.replace(mut me.held, .Some(reply))
+                    if move was is .Some(r) { r.refuse() }
+                }
+            }
+            .Answer { reply } => { let _ = reply.send(true) },
+            .Use => me.used_after = (ctx.now() - me.asked) / 1_000_000,
+        }
+    }
+    fn close(move me: Desk) {
+        let Desk { held, .. } = move me
+        if move held is .Some(r) { r.refuse() }
+    }
+}
+
+/// Client 0 asks, waits 5 ms and uses the desk. Client 1 only lets 10 ms go by.
+fn ask_then_use(client: u64, step: u64, desk: u64) -> Option<Event<u64, DeskMsg>> {
+    if client == 1 { return if step == 0 { .Some(Event.pause(std.time.millis(10))) } else { .None } }
+    match step {
+        0 => .Some(Event.ask(desk, "request") { move reply => DeskMsg.Request { reply } }),
+        1 => .Some(Event.pause(std.time.millis(5))),
+        2 => .Some(Event.tell(desk, "use", DeskMsg.Use)),
+        _ => .None,
+    }
+}
+
+test "a pause after a question starts when the answer comes" {
+    let r = explore<Desk, u64, DeskMsg, NoWork>(.{}, 1, { c, n => ask_then_use(c, n, 1) }, no_work) { s => s.all { _, d => d.used_after < 15 } }
+    assert r.to_str() == "breaks after 4 steps:\n  1. request\n  2. a timer fires, 10 ms in (step 1 -> true)\n  3. time passes, to 15 ms\n  4. use"
+}
+
+test "a caller can give up at any time, and only then goes on" {
+    let r = explore<Desk, u64, DeskMsg, NoWork>(.{}, 2, { c, n => ask_then_use(c, n, 2) }, no_work) { s => s.all { _, d => d.used_after < 15 } }
+    assert r.to_str() == "breaks after 5 steps:\n  1. request\n  2. time passes, to 10 ms\n  3. the caller in step 1 stops waiting\n  4. time passes, to 15 ms\n  5. use"
+}
+
+test "answers in one step claim no order" {
+    let r = explore<Table, str, TableMsg, NoWork>(.{}, 2, { c, n =>
+        if n > 0 { .None } else { .Some(Event.ask("chess", "player $c") { move reply => TableMsg.Play { who: c, reply } }) }
+    }, no_work) { s => s.answers.len() < 2 || (s.answers[0].client == 0 && s.answers[1].client == 1 && s.answers[0].at == s.answers[1].at) }
+    assert r.is_proved()
 }

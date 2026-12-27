@@ -134,8 +134,9 @@ be in the fridge or with someone who was told yes:
 
 ```blood
 let report = atria.explore<Fridge, str, FridgeMsg, atria.NoWork>(.{}, 3, busy_morning, atria.no_work) { now =>
-    let handed_out = 2 * now.told("true")
-    now.all { _, fridge => fridge.pints + handed_out == 0 || fridge.pints + handed_out == 3 }
+    let given = 3 * now.done(0)
+    let taken = 2 * now.told("true")
+    now.all { _, fridge => fridge.pints + taken == given }
 }
 assert report.is_proved()
 ```

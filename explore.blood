@@ -28,8 +28,9 @@ pub fn Event.tell<K, M: ?Discard>(move key: K, move label: str, move msg: M) -> 
     Event { what: What.Tell { key, msg }, label }
 }
 
-/// Asks the actor at `key` a question, as [[System.ask]] does. The caller may hear the answer, or stop
-/// waiting at any point before it. What it hears is in [[Scene.answers]].
+/// Asks the actor at `key` a question, as [[System.ask]] does. The client waits, and goes on to its next
+/// event when it hears the answer or stops waiting, which it may do at any point. What it hears is in
+/// [[Scene.answers]].
 pub fn Event.ask<K, M: ?Discard, R: std.Portable>(move key: K, move label: str, make: |move Reply<R>| -> M from {}) -> Event<K, M> {
     let hears = std.sync.Channel.new<str>(1)
     let msg = make(Reply { to: Caller.Pretend { sink: hears.sink() } })
@@ -48,8 +49,11 @@ pub struct Answer {
     pub client: u64,
     /// Which of the client's events was the question, counting from 0.
     pub step: u64,
-    /// The answer as text, or `.None` if the handler gave up on it.
+    /// The answer as text, or `.None` if it was refused.
     pub said: Option<str>,
+    /// The step of the story in which it was heard, counting from 1. Two answers in one step came in no
+    /// particular order.
+    pub at: u64,
 }
 
 /// Everything there is to check after a step.
@@ -57,8 +61,9 @@ pub struct Answer {
 pub struct Scene<K, A> {
     priv slots: [Option<Slot<K, A>>],
     priv stopped: [Slot<K, A>],
-    /// What callers have heard so far, in order.
+    /// What callers have heard so far, by client and then by question.
     pub answers: [Answer],
+    priv sent: [u64],
 }
 
 /// Whether `rule` is true of every actor, including one that stopped in this step.
@@ -81,6 +86,9 @@ pub fn Scene.told<K, A: ?Discard>(s: Scene<K, A>, answer: str) -> u64 {
     for a in s.answers { if a.said is .Some(said) { if said == answer { n += 1 } } }
     n
 }
+
+/// How many of its events `client` has been through.
+pub fn Scene.done<K, A: ?Discard>(s: Scene<K, A>, client: u64) -> u64 { if client < s.sent.len() { s.sent[client] } else { 0 } }
 
 /// What [[explore]] found.
 @derive(Eq, Show)
@@ -114,7 +122,7 @@ pub fn Report.to_str(r: Report) -> str {
 /// Tries every order in which these things can happen, on the handlers you ship:
 ///
 /// - Each of `clients` goes through its events, `script(client, step)`, from step 0 until `.None`.
-/// - A client that asked a question hears the answer, or stops waiting before it comes.
+/// - A client waiting for an answer stops waiting.
 /// - Actors' messages to each other arrive, in order between any two actors.
 /// - Jobs finish, with the result of `job`.
 /// - The next timer fires, or the next [[Event.pause]] ends. When several are due together, any may go
@@ -124,7 +132,9 @@ pub fn Report.to_str(r: Report) -> str {
 ///
 /// The clock moves only when a timer fires or a pause ends, so a rule about time needs a script with a
 /// pause long enough to break it. Something due later never happens first, though a busy worker can be
-/// that late. Mailbox limits, a question that expires in line and [[System]] itself aren't explored. The
+/// that late. A message from a client is handled before that client's next event; for two that may cross,
+/// use two clients. An actor's message to itself may come after someone else's, as it can on a busy
+/// worker. Mailbox limits, a question that expires in line and [[System]] itself aren't explored. The
 /// outbox has its default limit, and an order in which a handler hits it counts as cut short. A handler
 /// that traps ends the test.
 pub fn explore<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Show, M: ?Discard + std.Storable + Message, J>(
@@ -138,18 +148,21 @@ pub fn explore<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash
         let path: Vec<Choice> = []
         let cut = false
         loop {
-            if orders == limits.orders { return Report { orders, complete: false, frozen: false, story: .None } }
+            if orders == limits.orders { return Report { orders, complete: false, frozen: looked && !moved, story: .None } }
             orders += 1
             let world: World<K, A, M, J> = world_new(limits.forget)
-            for c in 0..clients {
+            for _ in 0..clients {
                 world.ready.push_linear(.None)
                 world.due.push(0)
                 world.sent.push(0)
-                world_load(mut world, c, script(c, 0))
+                world.busy.push(false)
             }
             let end = Ending.Finished
             let step: u64 = 0
             while true {
+                for c in 0..clients {
+                    if !world.busy[c] { world_load(mut world, c, script(c, world.sent[c])) }
+                }
                 let options = world_options(mut world)
                 if options.len() == 0 { break }
                 if step == depth {
@@ -158,11 +171,8 @@ pub fn explore<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash
                 }
                 if step == path.len() { path.push(Choice { taken: 0, of: options.len() }) }
                 match options[path[step].taken] {
-                    .Client { index, gone } => {
-                        world_act(mut world, index, gone)
-                        world.sent[index] += 1
-                        world_load(mut world, index, script(index, world.sent[index]))
-                    }
+                    .Client { index, gone } => world_act(mut world, index, gone),
+                    .GiveUp { index } => world_give_up(mut world, index),
                     .Wire { index } => world_carry(mut world, index),
                     .Job { index } => {
                         let Started { pending, job: given } = world.running.remove(index) ?? break
@@ -191,7 +201,7 @@ pub fn explore<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash
             if world.now > 0 { moved = true }
             let story = world_close(move world)
             match end {
-                .Broken => return Report { orders, complete: false, frozen: false, story: .Some(move story) },
+                .Broken => return Report { orders, complete: false, frozen: looked && !moved, story: .Some(move story) },
                 .Cut => cut = true,
                 .Finished => (),
             }
@@ -199,14 +209,14 @@ pub fn explore<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash
         }
         if !cut { return Report { orders, complete: true, frozen: looked && !moved, story: .None } }
     }
-    Report { orders, complete: false, frozen: false, story: .None }
+    Report { orders, complete: false, frozen: looked && !moved, story: .None }
 }
 
 @derive(Copy) priv struct Choice { taken: u64, of: u64 }
 
 @derive(Copy) priv enum Ending { Finished, Cut, Broken }
 
-@derive(Copy) priv enum Step { Client { index: u64, gone: bool }, Wire { index: u64 }, Job { index: u64 }, Timer { pending: Pending }, Forget { slot: u64 } }
+@derive(Copy) priv enum Step { Client { index: u64, gone: bool }, GiveUp { index: u64 }, Wire { index: u64 }, Job { index: u64 }, Timer { pending: Pending }, Forget { slot: u64 } }
 
 /// Moves to the next untried order. Returns `false` when there is none.
 priv fn next_path(mut path: Vec<Choice>) -> bool {
@@ -232,6 +242,8 @@ priv linear struct World<K, A, M, J> {
     ready: Vec<Option<Event<K, M>>>,
     due: Vec<u64>,
     sent: Vec<u64>,
+    /// Whether each client has an event ready, or an answer to wait for, and so needs no new one yet.
+    busy: Vec<bool>,
     asked: Vec<Question>,
     answers: Vec<Answer>,
     wires: Vec<Outgoing<K, M>>,
@@ -243,17 +255,18 @@ priv fn world_new<K, A: ?Discard, M: ?Discard + std.Storable, J>(forget: bool) -
     let shard: Shard<K, A, M, J> = shard_new(Config { idle: std.time.Duration { ns: 0 } }, 0)
     shard.keep = true
     World {
-        shard, now: 0, forget, ready: Vec.new_linear(), due: [], sent: [], asked: Vec.new_linear(), answers: [],
+        shard, now: 0, forget, ready: Vec.new_linear(), due: [], sent: [], busy: [], asked: Vec.new_linear(), answers: [],
         wires: Vec.new_linear(), running: [], story: [],
     }
 }
 
 priv fn world_scene<K, A: ?Discard, M: ?Discard + std.Storable, J>(w: World<K, A, M, J>) -> Scene<K, A> {
-    Scene { slots: w.shard.slots.view_linear(), stopped: w.shard.stopped.view_linear(), answers: w.answers }
+    Scene { slots: w.shard.slots.view_linear(), stopped: w.shard.stopped.view_linear(), answers: w.answers, sent: w.sent }
 }
 
 priv fn world_load<K: std.Storable, A: ?Discard, M: ?Discard + std.Storable + Message, J>(mut w: World<K, A, M, J>, index: u64, move next: Option<Event<K, M>>) {
     if next is .Some(e) { if e.what is .Pause { ns } { w.due[index] = w.now + ns } }
+    w.busy[index] = true
     let was = std.mem.replace(mut w.ready[index], move next)
     match move was { .Some(e) => event_refuse(move e), .None => () }
 }
@@ -301,13 +314,13 @@ priv fn world_options<K: std.Eq, A: ?Discard, M: ?Discard + std.Storable + Messa
             .Tell { .. } => steps.push(.Client { index: i, gone: false }),
             .Ask { .. } => {
                 steps.push(.Client { index: i, gone: false })
-                // A caller can stop waiting at any point, but only `send` can tell. So deciding it now
-                // covers every later moment.
+                // The deadline can pass while the handler runs.
                 steps.push(.Client { index: i, gone: true })
             }
             .Pause { ns: _ } => if w.due[i] <= soon { steps.push(.Client { index: i, gone: false }) },
         }
     }
+    for i in 0..w.asked.len() { steps.push(.GiveUp { index: i }) }
     let wires = w.wires.view_linear()
     for i in 0..wires.len() {
         let first = true
@@ -342,11 +355,13 @@ priv fn add_timers<K, A: ?Discard, M: ?Discard + std.Storable, J>(s: Shard<K, A,
     }
 }
 
-/// Carries out a client's next event. If `gone`, it won't be there for the answer.
+/// Carries out a client's next event. If `gone`, it stops waiting before the handler can answer.
 priv fn world_act<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(mut w: World<K, A, M, J>, index: u64, gone: bool) {
     let taken = std.mem.replace(mut w.ready[index], .None)
     let .Some(e) = move taken else { return }
     let Event { what, label } = move e
+    w.sent[index] += 1
+    w.busy[index] = false
     match move what {
         .Tell { key, msg } => {
             w.story.push(move label)
@@ -357,7 +372,8 @@ priv fn world_act<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard +
             if gone { std.sync.Channel.close(hears) }
             let _ = shard_deliver(mut w.shard, w.now, move key, move msg)
             if gone { std.sync.Channel.release(move hears) } else {
-                w.asked.push_linear(Question { client: index, step: w.sent[index], line: w.story.len() - 1, hears })
+                w.busy[index] = true
+                w.asked.push_linear(Question { client: index, step: w.sent[index] - 1, line: w.story.len() - 1, hears })
             }
         }
         .Pause { ns: _ } => {
@@ -365,6 +381,15 @@ priv fn world_act<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard +
             w.story.push("time passes, to ${w.now / 1_000_000} ms")
         }
     }
+}
+
+priv fn world_give_up<K, A: ?Discard, M: ?Discard + std.Storable, J>(mut w: World<K, A, M, J>, index: u64) {
+    let taken = try w.asked.remove(index)
+    let .Ok(q) = move taken else { return }
+    let Question { client, step: _, line, hears } = move q
+    std.sync.Channel.release(move hears)
+    w.busy[client] = false
+    w.story.push("the caller in step ${line + 1} stops waiting")
 }
 
 /// Hands callers the answers that have come in.
@@ -384,7 +409,10 @@ priv fn world_listen<K, A: ?Discard, M: ?Discard + std.Storable, J>(mut w: World
         let last = w.story.len() - 1
         let words = said ?? "refused"
         w.story[last].push(if line == last { " -> $words" } else { " (step ${line + 1} -> $words)" })
-        w.answers.push(Answer { client, step, said })
+        w.busy[client] = false
+        let at: u64 = 0
+        while at < w.answers.len() && (w.answers[at].client, w.answers[at].step) < (client, step) { at += 1 }
+        w.answers.insert(at, Answer { client, step, said, at: last + 1 }) ?? ()
     }
 }
 

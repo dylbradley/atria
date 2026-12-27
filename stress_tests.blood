@@ -30,3 +30,30 @@ test "threads: nothing is lost or handled twice, with tiny mailboxes" {
         assert got == (6_000, 6_000)
     }
 }
+
+@derive(Copy)
+struct Teller { heard: u64 }
+
+impl Actor<u64, RoomMsg, NoWork> for Teller {
+    fn create(key: u64, first: RoomMsg) -> Option<Teller> { .Some(Teller { heard: 0 }) }
+    fn handle(mut me: Teller, mut ctx: Context<u64, RoomMsg, NoWork>, move msg: RoomMsg) {
+        match move msg {
+            .Slow { reply } => if reply.send(1) { me.heard += 1 },
+            .Count { reply } => { let _ = reply.send(me.heard) },
+            other => Message.refuse(move other),
+        }
+    }
+    fn close(move me: Teller) {}
+}
+
+test "threads: an actor and its callers agree on how many answers were heard" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let (heard, sent) = run<Teller, u64, RoomMsg, NoWork, (u64, u64)>(Config { workers: 1 }) { all =>
+            let heard: u64 = 0
+            // Deadlines from 0 to 60 us, around how long an answer takes.
+            for i in 0..5_000 { heard += all.ask(1, std.time.Duration { ns: (i % 60).to_i64() * 1000 }) { move reply => RoomMsg.Slow { reply } } ?? 0 }
+            (heard, all.ask(1, std.time.millis(20_000)) { move reply => RoomMsg.Count { reply } } ?? 0)
+        }
+        assert heard == sent
+    }
+}
