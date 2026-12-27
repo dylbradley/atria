@@ -119,8 +119,9 @@ supply the messages and what the slow jobs return. The handlers are the ones you
 - **Nothing is saved.** Restart, and every fridge is empty.
 - **A slow handler blocks its neighbours**, the other actors on the same worker. They share a mailbox
   too, so one very popular actor can fill it.
-- **About 250 callers can wait at once**, because each one
-  [holds a thread](https://github.com/anomalyco/blood/issues/1881). Past 16 cores the limit is higher.
+- **Only so many callers can wait at once**, because each one
+  [holds a thread](https://github.com/anomalyco/blood/issues/1881). On most machines it's about 250. In a
+  small container it can be far fewer.
 - **Helpers must be cancelled, never joined.** `rooms.work` runs until you stop it. Join it and your
   program waits forever.
 - **Closing time is abrupt.** When `run` ends, messages you already sent are handled. Timers, unfinished

@@ -103,7 +103,7 @@ test "a finished job still counts when its helper is cancelled at a full mailbox
         }
         let result = late.view_linear()[0].try_recv()
         match move result {
-            .Ok(e) => accept(mut s, 0, move e),
+            .Ok(e) => accept(mut s, move e),
             .Err(_) => (),
         }
         let still_waiting = shard_wants(s, pending)
@@ -134,7 +134,7 @@ test "a caller cancelled in line is told the truth: its question never runs" (se
         let shard: Shard<u64, Room, RoomMsg, u64> = shard_new(.{}, 0)
         let queued = inboxes.view_linear()[0].try_recv()
         match move queued {
-            .Ok(e) => accept(mut shard, 0, move e),
+            .Ok(e) => accept(mut shard, move e),
             .Err(_) => (),
         }
         // An actor exists only if a handler was about to run.
@@ -482,5 +482,77 @@ test "tell_within tries once even when its time is up" (seed: u64) {
             try rooms.tell_within(SlowKey { n: 1 }, std.time.millis(5), .Kick)
         }
         assert got.is_ok()
+    }
+}
+
+// Making an actor can be slow too, and one can be made while its worker is about to sleep.
+
+linear enum NestMsg { Hatch, Leave, Set { reply: Reply<u64> }, Ring, Rings { reply: Reply<u64> } }
+
+impl Message for NestMsg {
+    fn refuse(move m: NestMsg) {
+        match move m {
+            .Set { reply } => reply.refuse(),
+            .Rings { reply } => reply.refuse(),
+            .Hatch | .Leave | .Ring => (),
+        }
+    }
+}
+
+@derive(Copy)
+struct Nest { rings: u64 }
+
+impl Actor<u64, NestMsg, NoWork> for Nest {
+    /// Takes 10 ms, but only for nest 1.
+    fn create(key: u64, first: NestMsg) -> Option<Nest> {
+        if key == 1 { let _ = std.Hash.hash(SlowKey { n: 1 }) }
+        .Some(Nest { rings: 0 })
+    }
+    fn handle(mut me: Nest, mut ctx: Context<u64, NestMsg, NoWork>, move msg: NestMsg) {
+        match move msg {
+            .Hatch => { let _ = ctx.after(std.time.millis(10), .Leave) },
+            .Leave => {
+                ctx.tell(3, .Ring) ?? ()
+                ctx.stop()
+            }
+            .Set { reply } => {
+                let _ = ctx.after(std.time.millis(5), .Ring)
+                let _ = reply.send(ctx.now())
+            }
+            .Ring => me.rings += 1,
+            .Rings { reply } => { let _ = reply.send(me.rings) },
+        }
+    }
+    fn close(move me: Nest) {}
+}
+
+fn rings(nests: System<u64, NestMsg, NoWork>, key: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    nests.ask(key, std.time.millis(500)) { move reply => NestMsg.Rings { reply } }?
+}
+
+test "a timer set by an actor that was slow to make isn't early" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Nest, u64, NestMsg, NoWork, Result<(u64, u64), Error>>(Config { workers: 1 }) { nests =>
+            try {
+                let start = std.sys.Clock.now()
+                let set = nests.ask(1, std.time.millis(500)) { move reply => NestMsg.Set { reply } }?
+                wait(1)
+                ((set - start) / 1_000_000, rings(nests, 1)?)
+            }
+        }
+        assert got? == (10, 0)
+    }
+}
+
+test "an actor made just before its worker sleeps is still forgotten on time" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Nest, u64, NestMsg, NoWork, Result<u64, Error>>(Config { workers: 1, idle: std.time.millis(5) }) { nests =>
+            try {
+                nests.tell(2, .Hatch)?
+                wait(40)
+                rings(nests, 3)?
+            }
+        }
+        assert got? == 0
     }
 }

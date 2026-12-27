@@ -233,16 +233,17 @@ priv fn own<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + 
         loop {
             let done = late[me].try_recv()
             let .Ok(e) = move done else { break }
-            accept(mut shard, std.sys.Clock.now(), move e)
+            accept(mut shard, move e)
         }
-        let next_idle = shard_evict(mut shard, std.sys.Clock.now())
         flush(mut shard, me, inboxes, jobs, mut stuck)
+        // After `flush`, which can make actors that need forgetting too.
+        let next_idle = shard_evict(mut shard, std.sys.Clock.now())
         let nap = nap_ns(shard_next_alarm(mut shard), next_idle, std.sys.Clock.now())
         if shard.ctx.held > 0 || queue_len(shard.ctx.jobs) > 0 { nap = std.num.min(nap, RETRY_NS) }
         if queue_len(shard.ctx.out) > 0 { nap = 0 }
         let first = inboxes[me].recv_timeout(nap)
         match move first {
-            .Ok(e) => accept(mut shard, std.sys.Clock.now(), move e),
+            .Ok(e) => accept(mut shard, move e),
             .Err(.Timeout) => continue,
             .Err(.Closed) => break,
         }
@@ -250,7 +251,7 @@ priv fn own<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + 
             flush(mut shard, me, inboxes, jobs, mut stuck)
             let more = inboxes[me].try_recv()
             let .Ok(e) = move more else { break }
-            accept(mut shard, std.sys.Clock.now(), move e)
+            accept(mut shard, move e)
         }
     }
     Vec.drain_with(move stuck) { move q =>
@@ -266,14 +267,25 @@ priv fn nap_ns(alarm: Option<u64>, idle: Option<u64>, now: u64) -> u64 {
     if at <= now { 0 } else { std.num.min(at - now, NAP_NS) }
 }
 
-priv fn accept<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable, M: ?Discard + std.Storable + Message, J>(mut shard: Shard<K, A, M, J>, now: u64, move e: Envelope<K, M>) {
+/// Delivers `msg`, making its actor first if needed. That can be slow, so the handler gets the time
+/// after it. Refuses `msg` if there is no actor and none was made.
+priv fn deliver<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable, M: ?Discard + std.Storable + Message, J>(mut shard: Shard<K, A, M, J>, move key: K, move msg: M) needs { std.sys.Clock } {
+    if !shard_ready(mut shard, std.sys.Clock.now(), key, msg) {
+        Message.refuse(move msg)
+        return
+    }
+    let at = shard.index.get_cloned(key) ?? 0
+    shard_handle(mut shard, std.sys.Clock.now(), at, move msg)
+}
+
+priv fn accept<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable, M: ?Discard + std.Storable + Message, J>(mut shard: Shard<K, A, M, J>, move e: Envelope<K, M>) needs { std.sys.Clock } {
     match move e {
-        .Tell { key, msg } => { let _ = shard_deliver(mut shard, now, move key, move msg) },
-        .Done { pending, msg } => { let _ = shard_finish(mut shard, now, pending, move msg) },
+        .Tell { key, msg } => deliver(mut shard, move key, move msg),
+        .Done { pending, msg } => { let _ = shard_finish(mut shard, std.sys.Clock.now(), pending, move msg) },
         .Ask { key, msg, fate } => {
             let (_, ours) = fate.with { f => f.compare_exchange(QUEUED, TAKEN, .AcqRel, .Acquire) }
-            if ours && shard_ready(mut shard, now, key, msg) {
-                let _ = shard_deliver(mut shard, now, move key, move msg)
+            if ours && shard_ready(mut shard, std.sys.Clock.now(), key, msg) {
+                deliver(mut shard, move key, move msg)
             } else {
                 // Say so before the caller sees its reply dropped.
                 if ours { fate.with { f => f.store(DECLINED, .Release) } }
@@ -297,7 +309,7 @@ priv fn flush<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash 
         let Outgoing { from: _, key, msg } = move o
         let to = route(key, stuck.len())
         if to == me {
-            let _ = shard_deliver(mut shard, std.sys.Clock.now(), move key, move msg)
+            deliver(mut shard, move key, move msg)
             continue
         }
         queue_push(mut stuck[to], Envelope.Tell { key, msg })
