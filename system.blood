@@ -148,16 +148,26 @@ priv fn await_answer<R: std.Portable>(answers: std.sync.Channel<R>, fate: std.sy
             // cancelled, which `recv_timeout` reports as `Closed`.
             let (_, gave_up) = fate.with { f => f.compare_exchange(QUEUED, ABANDONED, .AcqRel, .Acquire) }
             if gave_up { return .Err(if why is .Timeout { Error.Expired } else { Error.Unavailable }) }
-            // Still open means the handler may yet answer. Look at this first: an answer sent before
-            // the close is then sure to be seen below.
-            let closed = answers.is_closed()
-            let late = answers.try_recv()
-            if move late is .Ok(v) { return .Ok(move v) }
-            let state = fate.with { f => f.load(.Acquire) }
-            if state == DECLINED { return .Err(.Unavailable) }
-            .Err(if closed { Error.Refused } else { Error.Timeout })
+            let verdict = last_look({ => answers.is_closed() }, { => answers.try_recv() })
+            match move verdict {
+                .Ok(v) => .Ok(move v),
+                .Err(e) => {
+                    let state = fate.with { f => f.load(.Acquire) }
+                    .Err(if state == DECLINED { Error.Unavailable } else { e })
+                }
+            }
         }
     }
+}
+
+/// Decides how a question ended once its caller stops waiting. The handler may answer and hang up
+/// between the two looks, so `hung_up` goes first: an answer sent before a hang-up it saw is then
+/// sure to be there for `take`.
+priv fn last_look<R: std.Portable>(hung_up: || -> bool, take: || -> Result<R, std.sync.TryRecvError> from {}) -> Result<R, Error> {
+    let closed = hung_up()
+    let late = take()
+    if move late is .Ok(v) { return .Ok(move v) }
+    .Err(if closed { Error.Refused } else { Error.Timeout })
 }
 
 /// Puts `e` in `inbox`, retrying until `deadline`. Refuses it and says why on failure.
