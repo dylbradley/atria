@@ -1,0 +1,99 @@
+/// A blood bank that remembers. Every fridge is an actor, and a file in the folder `fridges`:
+///
+/// ```sh
+/// blood run vault.main give O- 3
+/// blood run vault.main take O- 2
+/// ```
+namespace vault
+
+pub linear enum FridgeMsg {
+    /// Answers with how many pints there are now, once that is saved.
+    Give { pints: u64, reply: atria.Reply<u64> },
+    Given { total: u64, reply: atria.Reply<u64> },
+    /// Answers `true` once the pints are out of the saved fridge too.
+    Take { pints: u64, reply: atria.Reply<bool> },
+    Taken { pints: u64, reply: atria.Reply<bool> },
+}
+
+impl atria.Message for FridgeMsg {
+    fn refuse(move m: FridgeMsg) {
+        match move m {
+            .Give { pints: _, reply } | .Given { total: _, reply } => reply.refuse(),
+            .Take { pints: _, reply } | .Taken { pints: _, reply } => reply.refuse(),
+        }
+    }
+}
+
+@derive(Copy)
+pub struct Fridge { pints: u64 }
+
+impl atria.Actor<str, FridgeMsg, atria.NoWork> for Fridge {
+    fn create(key: str, first: FridgeMsg) -> Option<Fridge> { .Some(Fridge { pints: 0 }) }
+
+    fn handle(mut me: Fridge, mut ctx: atria.Context<str, FridgeMsg, atria.NoWork>, move msg: FridgeMsg) {
+        match move msg {
+            .Give { pints, reply } => {
+                me.pints += pints
+                ctx.save_then(.Given { total: me.pints, reply })
+            }
+            .Given { total, reply } => { let _ = reply.send(total) },
+            .Take { pints, reply } => {
+                if me.pints < pints {
+                    let _ = reply.send(false)
+                    return
+                }
+                // Out of the fridge first. If the power fails now a pint may be lost, but never given out twice.
+                me.pints -= pints
+                ctx.save_then(.Taken { pints, reply })
+            }
+            // Nobody there to take them any more, so back they go.
+            .Taken { pints, reply } => if !reply.send(true) {
+                me.pints += pints
+                ctx.save()
+            },
+        }
+    }
+
+    fn close(move me: Fridge) {}
+
+    fn save(me: Fridge) -> Option<str> { if me.pints == 0 { .None } else { .Some("${me.pints}") } }
+
+    fn load(key: str, saved: str) -> Option<Fridge> {
+        let pints = (try std.num.parse_u64(saved)).ok() ?? return .None
+        .Some(Fridge { pints })
+    }
+}
+
+fn serve(fridges: atria.System<str, FridgeMsg, atria.NoWork>, what: str, kind: str, pints: u64) -> str needs { std.sys.Clock } fails { atria.Error } {
+    let soon = std.time.millis(2_000)
+    if what == "give" {
+        let total = fridges.ask(kind.clone(), soon) { move reply => FridgeMsg.Give { pints, reply } }?
+        return "thank you, that makes $total of $kind"
+    }
+    let yes = fridges.ask(kind.clone(), soon) { move reply => FridgeMsg.Take { pints, reply } }?
+    if yes { "$pints of $kind, coming up" } else { "we don't have $pints of $kind" }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Files("fridges") } {
+        let args = std.os.args()
+        let pints = if args.len() == 3 { (try std.num.parse_u64(args[2])).ok() ?? 0 } else { 0 }
+        if pints == 0 || (args[0] != "give" && args[0] != "take") {
+            std.sys.Stdio.eprintln("say give or take, a blood type, and how many pints: give O- 3")
+            return 2
+        }
+        let said = atria.run_saved<Fridge, str, FridgeMsg, atria.NoWork, Result<str, atria.Error>>(.{}, { team => atria.no_helpers(team) }) { fridges =>
+            try { serve(fridges, args[0], args[1], pints)? }
+        }
+        match said {
+            .Ok(words) => {
+                std.sys.Stdio.eprintln(words)
+                0
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("the fridge won't open: $e")
+                1
+            }
+        }
+    }
+}

@@ -17,6 +17,9 @@ pub trait Message {
 
 /// State with a key, changed only by its own messages. `J` is the slow work it can start with
 /// [[Context.start]]; use [[NoWork]] when there is none.
+///
+/// [[Actor.save]] and [[Actor.load]] are for actors that [[run_saved]] keeps in a [[Store]]. Leave them
+/// out otherwise.
 pub trait Actor<K, M: ?Discard, J> {
     /// Makes the state for `key` when a message arrives and no actor is there. Return `.None` to
     /// refuse a message that shouldn't bring an actor to life, such as leaving a room.
@@ -26,6 +29,12 @@ pub trait Actor<K, M: ?Discard, J> {
     /// The actor stopped, was idle too long, or the system is stopping. Its state goes with it, so
     /// refuse any [[Reply]] it still holds. Usually empty.
     fn close(move me: Self)
+    /// The state as text, to be kept in the [[Store]]. `.None` if there is nothing worth keeping, which
+    /// erases what was kept before.
+    fn save(me: Self) -> Option<str> { .None }
+    /// Makes the actor from what [[Actor.save]] wrote, perhaps long ago by an older version of your
+    /// program. Return `.None` if you can't read it: the message is refused and the text stays as it is.
+    fn load(key: K, saved: str) -> Option<Self> { .None }
 }
 
 /// The slow work of an actor that has none. Nothing makes one.
@@ -43,10 +52,11 @@ pub fn no_work<M: ?Discard>(move w: NoWork) -> M {
 /// sending again is safe.
 @derive(Copy, Eq, Show)
 pub enum Error {
-    /// The worker's mailbox was full. For [[System.ask]], it stayed full until the deadline.
+    /// The worker's mailbox was full, or this actor's share of it was. For [[System.ask]], it stayed full
+    /// until the deadline.
     Full,
-    /// The system is stopping, [[Actor.create]] returned `.None`, or the caller was cancelled while the
-    /// message was still queued. It will never be handled.
+    /// The system is stopping, [[Actor.create]] returned `.None`, the actor's saved copy couldn't be read,
+    /// or the caller was cancelled while the message was still queued. It will never be handled.
     Unavailable,
     /// The deadline passed while the message was still queued. It will never be handled.
     Expired,
@@ -71,8 +81,19 @@ pub struct Config {
     pub workers: u64 = 4,
     /// Messages waiting per worker before senders are told `Full`.
     pub mailbox: u64 = 1024,
+    /// How many of those may be for one actor, so that a popular one leaves room for its neighbours. Zero
+    /// means no limit. Messages from other actors count, but aren't turned away. Counting is by a hash of
+    /// the key, so about one actor in four thousand shares its limit with a given other one.
+    pub per_actor: u64 = 256,
     /// Messages, and separately jobs, that one worker's actors can have waiting to go out.
     pub outbox: u64 = 1024,
-    /// Forgets an actor this long after its last message, if it has no timer or job. Zero keeps it.
+    /// Forgets an actor this long after its last message, if it has no timer or job. Zero, the default,
+    /// keeps every actor in memory until it stops. Forgetting loses its state, unless [[run_saved]] keeps
+    /// it: then the actor is saved first and comes back with its next message.
     pub idle: std.time.Duration = std.time.Duration { ns: 0 },
+    /// How long to carry on once `body` has returned, for messages between actors, jobs, and timers due
+    /// in that time. Stops as soon as nothing is left. Zero drops them.
+    pub finish: std.time.Duration = std.time.Duration { ns: 0 },
+    /// For [[run_saved]]: how many actors are read or written at a time.
+    pub keepers: u64 = 4,
 }

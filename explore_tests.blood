@@ -343,7 +343,7 @@ impl Actor<u64, RoomMsg, NoWork> for Diarist {
 
 test "a busy worker lets a caller overtake a message an actor sent itself" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let seen = run<Diarist, u64, RoomMsg, NoWork, Result<u64, Error>>(Config { workers: 1 }) { all =>
+        let seen = run<Diarist, u64, RoomMsg, Result<u64, Error>>(Config { workers: 1 }) { all =>
             try {
                 all.tell(2, .Join { user: 1 })?
                 all.tell(1, .Kick)?

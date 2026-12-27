@@ -69,6 +69,8 @@ fn nap(ms: u64) -> RoomMsg needs { std.sys.Clock } {
     .Slept { ms }
 }
 
+fn nappers(team: Team<u64, RoomMsg, u64>) needs { std.tasks.Tasks, std.sys.Clock } { team.work(1) { move ms => nap(ms) } }
+
 fn count(rooms: System<u64, RoomMsg, u64>, key: u64) -> u64 needs { std.sys.Clock } fails { Error } {
     rooms.ask(key, std.time.millis(1000)) { move reply => RoomMsg.Count { reply } }?
 }
@@ -79,7 +81,7 @@ fn elapsed_ms(since: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() 
 
 test "a room counts its own members" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let got = run<Room, u64, RoomMsg, u64, Result<(u64, u64), Error>>(Config { workers: 3 }) { rooms =>
+        let got = run_with<Room, u64, RoomMsg, u64, Result<(u64, u64), Error>>(Config { workers: 3 }, { team => nappers(team) }) { rooms =>
             try {
                 for u in 0..5 { rooms.tell(1, .Join { user: u })? }
                 rooms.tell(2, .Join { user: 9 })?
@@ -92,7 +94,7 @@ test "a room counts its own members" (seed: u64) {
 
 test "leaving a room that isn't there doesn't make one" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let got = run<Room, u64, RoomMsg, u64, Result<u64, Error>>(Config { workers: 3 }) { rooms =>
+        let got = run_with<Room, u64, RoomMsg, u64, Result<u64, Error>>(Config { workers: 3 }, { team => nappers(team) }) { rooms =>
             try {
                 rooms.tell(1, .Join { user: 1 })?
                 rooms.tell(1, .Leave { user: 1 })?
@@ -106,7 +108,7 @@ test "leaving a room that isn't there doesn't make one" (seed: u64) {
 
 test "a handler that shrugs says so at once" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let got = run<Room, u64, RoomMsg, u64, (Error, u64)>(Config { workers: 3 }) { rooms =>
+        let got = run_with<Room, u64, RoomMsg, u64, (Error, u64)>(Config { workers: 3 }, { team => nappers(team) }) { rooms =>
             let start = std.sys.Clock.now()
             let e = try { let _ = rooms.ask(1, std.time.millis(1000)) { move reply => RoomMsg.Shrug { reply } }?; Error.Full } catch { why => why }
             (e, elapsed_ms(start))
@@ -117,7 +119,7 @@ test "a handler that shrugs says so at once" (seed: u64) {
 
 test "timers fire in simulated time" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let got = run<Room, u64, RoomMsg, u64, Result<(u64, u64), Error>>(Config { workers: 3 }) { rooms =>
+        let got = run_with<Room, u64, RoomMsg, u64, Result<(u64, u64), Error>>(Config { workers: 3 }, { team => nappers(team) }) { rooms =>
             try {
                 rooms.tell(1, .Join { user: 1 })?
                 rooms.tell(1, .KickIn { ms: 30_000 })?
@@ -133,7 +135,7 @@ test "timers fire in simulated time" (seed: u64) {
 
 test "closing a room drops its timers" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let got = run<Room, u64, RoomMsg, u64, Result<u64, Error>>(Config { workers: 3 }) { rooms =>
+        let got = run_with<Room, u64, RoomMsg, u64, Result<u64, Error>>(Config { workers: 3 }, { team => nappers(team) }) { rooms =>
             try {
                 rooms.tell(1, .KickIn { ms: 100 })?
                 rooms.tell(1, .Close)?
@@ -148,7 +150,7 @@ test "closing a room drops its timers" (seed: u64) {
 
 test "an idle room is forgotten, a busy one isn't" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let got = run<Room, u64, RoomMsg, u64, Result<(u64, u64), Error>>(Config { workers: 3, idle: std.time.millis(1000) }) { rooms =>
+        let got = run_with<Room, u64, RoomMsg, u64, Result<(u64, u64), Error>>(Config { workers: 3, idle: std.time.millis(1000) }, { team => nappers(team) }) { rooms =>
             try {
                 rooms.tell(1, .Join { user: 1 })?
                 rooms.tell(2, .Join { user: 1 })?
@@ -163,7 +165,7 @@ test "an idle room is forgotten, a busy one isn't" (seed: u64) {
 
 test "messages pass between workers with tiny mailboxes" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let got = run<Room, u64, RoomMsg, u64, Result<u64, Error>>(Config { workers: 3, mailbox: 1 }) { rooms =>
+        let got = run_with<Room, u64, RoomMsg, u64, Result<u64, Error>>(Config { workers: 3, mailbox: 1 }, { team => nappers(team) }) { rooms =>
             try rooms.ask(0, std.time.millis(60_000)) { move reply => RoomMsg.Pass { left: 200, reply } }
         }
         assert got? == 200
@@ -172,26 +174,20 @@ test "messages pass between workers with tiny mailboxes" (seed: u64) {
 
 test "slow work leaves the room free, and cancelling it means cancelled" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let got = run<Room, u64, RoomMsg, u64, Result<(u64, u64, u64, u64), Error>>(Config { workers: 3 }) { rooms =>
-            let out: Result<(u64, u64, u64, u64), Error> = .Err(.Full)
-            scope {
-                let helper = fork { rooms.work() { move ms => nap(ms) } }
-                out = try {
-                    let start = std.sys.Clock.now()
-                    rooms.tell(1, .Lookup { ms: 500 })?
-                    let during = count(rooms, 1)?
-                    let took = elapsed_ms(start)
-                    wait(600)
-                    let after = count(rooms, 1)?
-                    rooms.tell(1, .Lookup { ms: 500 })?
-                    wait(100)
-                    rooms.tell(1, .CancelLookup)?
-                    wait(600)
-                    (during, took, after, count(rooms, 1)?)
-                }
-                std.tasks.Task.cancel(move helper)
+        let got = run_with<Room, u64, RoomMsg, u64, Result<(u64, u64, u64, u64), Error>>(Config { workers: 3 }, { team => nappers(team) }) { rooms =>
+            try {
+                let start = std.sys.Clock.now()
+                rooms.tell(1, .Lookup { ms: 500 })?
+                let during = count(rooms, 1)?
+                let took = elapsed_ms(start)
+                wait(600)
+                let after = count(rooms, 1)?
+                rooms.tell(1, .Lookup { ms: 500 })?
+                wait(100)
+                rooms.tell(1, .CancelLookup)?
+                wait(600)
+                (during, took, after, count(rooms, 1)?)
             }
-            out
         }
         assert got? == (0, 0, 500, 500)
     }
@@ -204,7 +200,7 @@ fn ask_quickly(rooms: System<u64, RoomMsg, u64>) -> Result<u64, Error> needs { s
 test "a full mailbox: tell says so, ask gives up on time" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         // No worker drains this mailbox.
-        let rooms: System<u64, RoomMsg, u64> = system_new(1, 1, 1)
+        let rooms: System<u64, RoomMsg, u64> = system_new(Config { workers: 1, mailbox: 1, outbox: 1 }, false)
         let start = std.sys.Clock.now()
         assert ask_quickly(rooms) == .Err(.Expired)
         assert elapsed_ms(start) == 5
@@ -259,7 +255,7 @@ fn play(tables: System<str, TableMsg, NoWork>, who: u64) -> u64 needs { std.sys.
 
 test "a table answers the first player when the second arrives" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let got = run<Table, str, TableMsg, NoWork, (u64, u64)>(.{}) { tables =>
+        let got = run<Table, str, TableMsg, (u64, u64)>(.{}) { tables =>
             let pair: (u64, u64) = (0, 0)
             scope {
                 let first = fork { play(tables, 1) }
@@ -274,7 +270,7 @@ test "a table answers the first player when the second arrives" (seed: u64) {
 
 /// Blood wants a forked [[run]] in a function of its own.
 fn lonely() -> u64 needs { std.tasks.Tasks, std.sys.Clock } {
-    run<Room, u64, RoomMsg, u64, u64>(.{}) { rooms => count(rooms, 1) ?? 7 }
+    run_with<Room, u64, RoomMsg, u64, u64>(.{}, { team => nappers(team) }) { rooms => count(rooms, 1) ?? 7 }
 }
 
 test "a whole system can run in a task" {

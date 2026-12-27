@@ -1,0 +1,107 @@
+namespace atria
+
+fn cooked(move ms: u64) -> JarMsg { .Put { beans: 1 } }
+
+/// Ana puts 3 beans in, waits to hear that, and looks.
+fn put_and_look(step: u64, safely: bool) -> Option<Event<u64, JarMsg>> {
+    match step {
+        0 => .Some(Event.ask(1, "Ana puts 3 in") { move reply => if safely { JarMsg.PutSafely { beans: 3, reply } } else { JarMsg.PutHastily { beans: 3, reply } } }),
+        1 => .Some(Event.ask(1, "Ana looks") { move reply => JarMsg.Look { reply } }),
+        _ => .None,
+    }
+}
+
+test "what a caller was told is safe survives a crash" {
+    let r = explore<Jar, u64, JarMsg, u64>(Limits { saved: true, crash: true, forget: true }, 1, { _, n => put_and_look(n, true) }, cooked) { s =>
+        s.heard(0, 0) != .Some("3") || s.heard(0, 1).is_none() || s.heard(0, 1) == .Some("3")
+    }
+    assert r.is_proved()
+}
+
+test "answering before the save is found out" {
+    let r = explore<Jar, u64, JarMsg, u64>(Limits { saved: true, crash: true }, 1, { _, n => put_and_look(n, false) }, cooked) { s =>
+        s.heard(0, 0) != .Some("3") || s.heard(0, 1).is_none() || s.heard(0, 1) == .Some("3")
+    }
+    assert r.to_str() == "breaks after 3 steps:\n  1. Ana puts 3 in -> 3\n  2. the program dies and starts again, with 0 of 1 saves made\n  3. Ana looks -> 0"
+    let calm = explore<Jar, u64, JarMsg, u64>(Limits { saved: true, forget: true }, 1, { _, n => put_and_look(n, false) }, cooked) { s => s.heard(0, 1).is_none() || s.heard(0, 1) == .Some("3") }
+    assert calm.is_proved()
+}
+
+test "of two saves under way in a crash, either can make it" {
+    let r = explore<Jar, u64, JarMsg, u64>(Limits { saved: true, crash: true }, 2, { c, n => two_jars(c, n) }, cooked) { s => !(s.heard(0, 1) == .Some("0") && s.heard(1, 1) == .Some("3")) }
+    assert r.to_str() == "breaks after 5 steps:\n  1. client 0 puts 3 in\n  2. client 1 puts 3 in\n  3. the program dies and starts again, with 1 of 2 saves made\n  4. client 0 looks -> 0\n  5. client 1 looks -> 3"
+}
+
+fn two_jars(client: u64, step: u64) -> Option<Event<u64, JarMsg>> {
+    match step {
+        0 => .Some(Event.ask(client, "client $client puts 3 in") { move reply => JarMsg.PutSafely { beans: 3, reply } }),
+        1 => .Some(Event.ask(client, "client $client looks") { move reply => JarMsg.Look { reply } }),
+        _ => .None,
+    }
+}
+
+fn put_smash_look(step: u64) -> Option<Event<u64, JarMsg>> {
+    match step {
+        0 => .Some(Event.ask(1, "Ana puts 3 in") { move reply => JarMsg.PutSafely { beans: 3, reply } }),
+        1 => .Some(Event.tell(1, "Ana smashes it", JarMsg.Smash)),
+        2 => .Some(Event.ask(1, "Ana looks") { move reply => JarMsg.Look { reply } }),
+        _ => .None,
+    }
+}
+
+test "a stopped actor is erased, but dying first brings it back" {
+    let calm = explore<Jar, u64, JarMsg, u64>(Limits { saved: true, forget: true }, 1, { _, n => put_smash_look(n) }, cooked) { s => s.heard(0, 2).is_none() || s.heard(0, 2) == .Some("0") }
+    assert calm.is_proved()
+    let r = explore<Jar, u64, JarMsg, u64>(Limits { saved: true, crash: true }, 1, { _, n => put_smash_look(n) }, cooked) { s => s.heard(0, 2).is_none() || s.heard(0, 2) == .Some("0") }
+    assert r.to_str() == "breaks after 4 steps:\n  1. Ana puts 3 in, but stops waiting\n  2. Ana smashes it\n  3. the program dies and starts again, with 1 of 1 saves made\n  4. Ana looks -> 3"
+}
+
+/// Loses count when it is put away.
+@derive(Copy)
+struct Sieve { beans: u64 }
+
+impl Actor<u64, JarMsg, u64> for Sieve {
+    fn create(key: u64, first: JarMsg) -> Option<Sieve> { .Some(Sieve { beans: 0 }) }
+    fn handle(mut me: Sieve, mut ctx: Context<u64, JarMsg, u64>, move msg: JarMsg) {
+        match move msg {
+            .Put { beans } => me.beans += beans,
+            .Look { reply } => { let _ = reply.send(me.beans) },
+            other => Message.refuse(move other),
+        }
+    }
+    fn close(move me: Sieve) {}
+    fn save(me: Sieve) -> Option<str> { .Some("${me.beans}") }
+    fn load(key: u64, saved: str) -> Option<Sieve> { .Some(Sieve { beans: 0 }) }
+}
+
+fn sieve(step: u64) -> Option<Event<u64, JarMsg>> {
+    match step {
+        0 => .Some(Event.tell(1, "Ana puts 3 in", JarMsg.Put { beans: 3 })),
+        1 => .Some(Event.ask(1, "Ana looks") { move reply => JarMsg.Look { reply } }),
+        _ => .None,
+    }
+}
+
+test "a load that doesn't bring everything back is found out" {
+    let r = explore<Sieve, u64, JarMsg, u64>(Limits { saved: true, forget: true }, 1, { _, n => sieve(n) }, cooked) { s => s.heard(0, 1).is_none() || s.heard(0, 1) == .Some("3") }
+    assert r.to_str() == "breaks after 3 steps:\n  1. Ana puts 3 in\n  2. 1 is saved and forgotten\n  3. Ana looks -> 0"
+    let jar = explore<Jar, u64, JarMsg, u64>(Limits { saved: true, forget: true }, 1, { _, n => sieve(n) }, cooked) { s => s.heard(0, 1).is_none() || s.heard(0, 1) == .Some("3") }
+    assert jar.is_proved()
+}
+
+fn cook_later(step: u64) -> Option<Event<u64, JarMsg>> {
+    match step {
+        0 => .Some(Event.tell(1, "Ana puts 1 in", JarMsg.Put { beans: 1 })),
+        1 => .Some(Event.tell(1, "Ana cooks", JarMsg.Cook { ms: 1 })),
+        2 => .Some(Event.tell(1, "Ana sets a timer", JarMsg.Later { ms: 5, forever: false })),
+        3 => .Some(Event.tell(1, "Ana has it saved", JarMsg.Save)),
+        _ => .None,
+    }
+}
+
+test "timers and jobs die with the program" {
+    let r = explore<Jar, u64, JarMsg, u64>(Limits { saved: true, crash: true, steps: 10 }, 1, { _, n => cook_later(n) }, cooked) { s => s.all { _, jar => jar.beans <= 3 } }
+    assert r.complete && r.story.is_none()
+    let all = explore<Jar, u64, JarMsg, u64>(Limits { saved: true, crash: true, steps: 10 }, 1, { _, n => cook_later(n) }, cooked) { s => s.all { _, jar => jar.beans < 3 } }
+    assert (all.story ?? []).len() == 5
+}

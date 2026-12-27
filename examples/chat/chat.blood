@@ -74,6 +74,10 @@ fn translate(move t: Translate) -> RoomMsg needs { std.sys.Clock } {
     .Translated { line: "${t.from}: [fr] ${t.text}" }
 }
 
+fn translators(team: atria.Team<u64, RoomMsg, Translate>) needs { std.tasks.Tasks, std.sys.Clock } {
+    team.work(4) { move t => translate(move t) }
+}
+
 fn history(rooms: atria.System<u64, RoomMsg, Translate>, room: u64) -> Vec<str> needs { std.sys.Clock } fails { atria.Error } {
     rooms.ask(room, std.time.millis(1000)) { move reply => RoomMsg.History { reply } }?
 }
@@ -111,17 +115,11 @@ fn crowd(rooms: atria.System<u64, RoomMsg, Translate>, n: u64) needs { std.sys.C
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
-        let done = atria.run<Room, u64, RoomMsg, Translate, Result<(), atria.Error>>(.{}) { rooms =>
-            let out: Result<(), atria.Error> = .Ok(())
-            scope {
-                let helper = fork { rooms.work() { move t => translate(move t) } }
-                out = try {
-                    chat(rooms)?
-                    crowd(rooms, 100_000)?
-                }
-                std.tasks.Task.cancel(move helper)
+        let done = atria.run_with<Room, u64, RoomMsg, Translate, Result<(), atria.Error>>(.{}, { team => translators(team) }) { rooms =>
+            try {
+                chat(rooms)?
+                crowd(rooms, 100_000)?
             }
-            out
         }
         match done {
             .Ok(_) => 0,

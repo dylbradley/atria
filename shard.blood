@@ -2,8 +2,20 @@
 /// [[explore]] both drive it.
 namespace atria
 
-/// An actor. `mine` lists its timers and jobs.
-priv linear struct Slot<K, A> { key: K, state: A, life: u64, mine: Vec<Pending>, last: u64 }
+/// An actor. `mine` lists its timers and jobs. `version` counts the messages it handled, `clean` is the
+/// version its saved copy was last known to match, and `stored` is whether there may be such a copy.
+/// `watched` is whether an [[IdleCheck]] is waiting for it.
+priv linear struct Slot<K, A> {
+    key: K,
+    state: A,
+    life: u64,
+    mine: Vec<Pending>,
+    last: u64,
+    version: u64,
+    clean: Option<u64>,
+    stored: bool,
+    watched: bool,
+}
 
 @derive(Copy, Eq)
 priv struct IdleCheck { at: u64, owner: Owner }
@@ -26,6 +38,16 @@ priv linear struct Shard<K, A, M, J> {
     /// For [[explore]], which checks actors that stopped too: keeps them here instead of closing them.
     keep: bool,
     stopped: Vec<Slot<K, A>>,
+    /// What is under way in the [[Store]], what still has to go there, and what to try again.
+    changes: Map<K, Change>,
+    chores: Queue<Chore<K>>,
+    again: Vec<Again<K>>,
+    /// Whether the system has stopped, so that no handler may run any more.
+    closing: bool,
+    /// Messages handled, messages refused for want of an actor, and saves that failed.
+    handled: u64,
+    dropped: u64,
+    failed: u64,
     ctx: Context<K, M, J>,
 }
 
@@ -33,6 +55,7 @@ priv fn shard_new<K, A: ?Discard, M: ?Discard + std.Storable, J>(config: Config,
     Shard {
         index: Map.new(), slots: Vec.new_linear(), free: [], next_life: 1,
         idle_ns: std.num.max(config.idle.ns, 0).to_u64(), idle: std.BinaryHeap.new(), keep: false, stopped: Vec.new_linear(),
+        changes: Map.new(), chores: queue_new(), again: [], closing: false, handled: 0, dropped: 0, failed: 0,
         ctx: context_new(config.outbox, worker),
     }
 }
@@ -43,7 +66,7 @@ priv fn shard_ready<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard
 ) -> bool {
     if s.index.contains(key) { return true }
     let .Some(state) = Actor.create<A>(key, msg) else { return false }
-    shard_add(mut s, now, key.clone(), move state)
+    shard_add(mut s, now, key.clone(), move state, false)
     true
 }
 
@@ -52,6 +75,7 @@ priv fn shard_deliver<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Disca
     mut s: Shard<K, A, M, J>, now: u64, move key: K, move msg: M,
 ) -> bool {
     if !shard_ready(mut s, now, key, msg) {
+        s.dropped += 1
         Message.refuse(move msg)
         return false
     }
@@ -59,18 +83,20 @@ priv fn shard_deliver<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Disca
     true
 }
 
-priv fn shard_add<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable, J>(mut s: Shard<K, A, M, J>, now: u64, move key: K, move state: A) {
+priv fn shard_add<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable, J>(mut s: Shard<K, A, M, J>, now: u64, move key: K, move state: A, stored: bool) {
     let life = s.next_life
     s.next_life += 1
     let at = s.free.pop() ?? s.slots.len()
     s.index.insert(key.clone(), at)
-    let slot = Option.Some(Slot { key, state, life, mine: [], last: now })
+    // The copy of the last actor here may still be on its way out.
+    let copy = stored || s.changes.contains(key)
+    let slot = Option.Some(Slot { key, state, life, mine: [], last: now, version: 0, clean: if stored { .Some(0) } else { .None }, stored: copy, watched: s.idle_ns > 0 })
     put<K, A, M, J>(mut s.slots, at, move slot)
     if s.idle.len() > 2 * s.index.len() + SPARE { idle_sweep(mut s) }
     if s.idle_ns > 0 { s.idle.push(IdleCheck { at: now + s.idle_ns, owner: Owner { slot: at, life } }) }
 }
 
-priv fn shard_handle<K: std.Eq + std.Hash + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(mut s: Shard<K, A, M, J>, now: u64, at: u64, move msg: M) {
+priv fn shard_handle<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(mut s: Shard<K, A, M, J>, now: u64, at: u64, move msg: M) {
     let taken = std.mem.replace(mut s.slots[at], .None)
     let .Some(slot) = move taken else {
         Message.refuse(move msg)
@@ -80,6 +106,10 @@ priv fn shard_handle<K: std.Eq + std.Hash + std.Storable, A: ?Discard + std.Stor
     s.ctx.owner = Owner { slot: at, life: slot.life }
     s.ctx.stopping = false
     s.ctx.mine = std.mem.replace(mut slot.mine, [])
+    s.ctx.save = false
+    s.ctx.saved = []
+    s.handled += 1
+    slot.version += 1
     Actor.handle<A>(mut slot.state, mut s.ctx, move msg)
     let mine = std.mem.replace(mut s.ctx.mine, [])
     if s.ctx.stopping {
@@ -89,12 +119,19 @@ priv fn shard_handle<K: std.Eq + std.Hash + std.Storable, A: ?Discard + std.Stor
         }
         let _ = s.index.remove(slot.key)
         s.free.push(at)
+        if s.ctx.saving && (slot.stored || s.changes.contains(slot.key)) { shard_change(mut s, slot.key, .Erase, []) }
         if s.keep { s.stopped.push_linear(move slot) } else { slot_close<K, A, M, J>(move slot) }
         return
     }
     slot.mine = move mine
     slot.last = now
+    let save = s.ctx.saving && s.ctx.save
+    let key: Option<K> = if save { .Some(slot.key.clone()) } else { .None }
     put<K, A, M, J>(mut s.slots, at, .Some(move slot))
+    if key is .Some(k) {
+        let then = std.mem.replace(mut s.ctx.saved, [])
+        shard_change(mut s, k, .Save, move then)
+    }
 }
 
 /// Whether the actor `owner` names is still alive.
@@ -108,7 +145,7 @@ priv fn shard_wants<K, A: ?Discard, M: ?Discard + std.Storable, J>(s: Shard<K, A
 }
 
 /// Delivers a job's result, or refuses it if nobody wants it any more.
-priv fn shard_finish<K: std.Eq + std.Hash + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(mut s: Shard<K, A, M, J>, now: u64, pending: Pending, move result: M) -> bool {
+priv fn shard_finish<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(mut s: Shard<K, A, M, J>, now: u64, pending: Pending, move result: M) -> bool {
     let taken = context_take(mut s.ctx, pending)
     let .Some(w) = move taken else {
         Message.refuse(move result)
@@ -146,15 +183,15 @@ priv fn shard_next_alarm<K, A: ?Discard, M: ?Discard + std.Storable + Message, J
 }
 
 /// Fires the next timer if it is due by `now`.
-priv fn shard_fire<K: std.Eq + std.Hash + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(mut s: Shard<K, A, M, J>, now: u64) -> bool {
+priv fn shard_fire<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(mut s: Shard<K, A, M, J>, now: u64) -> bool {
     let .Some(at) = shard_next_alarm(mut s) else { return false }
     if at > now { return false }
     let .Some(alarm) = s.ctx.alarms.pop() else { return false }
     shard_ring(mut s, now, alarm.pending)
 }
 
-/// Delivers one timer's message now. Its alarm, if still queued, is skipped later.
-priv fn shard_ring<K: std.Eq + std.Hash + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(mut s: Shard<K, A, M, J>, now: u64, pending: Pending) -> bool {
+/// Delivers one timer's message now, or one that waited for a save. Its alarm, if still queued, is skipped later.
+priv fn shard_ring<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(mut s: Shard<K, A, M, J>, now: u64, pending: Pending) -> bool {
     let taken = context_take(mut s.ctx, pending)
     let .Some(w) = move taken else { return false }
     let Waiting { seq: _, owner, at: _, timer } = move w
@@ -175,8 +212,9 @@ priv fn idle_sweep<K, A: ?Discard, M: ?Discard + std.Storable, J>(mut s: Shard<K
     s.idle = move live
 }
 
-/// Forgets actors that have been idle long enough. Returns when to look again.
-priv fn shard_evict<K: std.Eq + std.Hash + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable, J>(mut s: Shard<K, A, M, J>, now: u64) -> Option<u64> {
+/// Forgets actors that have been idle long enough, once they are saved if they are to be. Returns when to
+/// look again.
+priv fn shard_evict<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable, J>(mut s: Shard<K, A, M, J>, now: u64) -> Option<u64> {
     loop {
         let next = s.idle.peek_cloned()
         let .Some(check) = next else { break .None }
@@ -192,6 +230,17 @@ priv fn shard_evict<K: std.Eq + std.Hash + std.Storable, A: ?Discard + std.Stora
         if again > now {
             s.idle.push(IdleCheck { at: again, owner: check.owner })
         } else if again > 0 {
+            if s.ctx.saving && !shard_is_safe(mut s, check.owner.slot) {
+                // If that needed no write, it is safe now. If it did, [[shard_changed]] looks again.
+                if !shard_is_safe(mut s, check.owner.slot) {
+                    let busy = std.mem.replace(mut s.slots[check.owner.slot], .None)
+                    if move busy is .Some(slot) {
+                        slot.watched = false
+                        put<K, A, M, J>(mut s.slots, check.owner.slot, .Some(move slot))
+                    }
+                    continue
+                }
+            }
             let taken = std.mem.replace(mut s.slots[check.owner.slot], .None)
             let .Some(slot) = move taken else { continue }
             let _ = s.index.remove(slot.key)
@@ -201,9 +250,33 @@ priv fn shard_evict<K: std.Eq + std.Hash + std.Storable, A: ?Discard + std.Stora
     }
 }
 
+/// Sees to it that the actor at `key`, if there is one, will be forgotten once idle. It may have been
+/// waiting to be saved.
+priv fn shard_watch<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable, J>(mut s: Shard<K, A, M, J>, now: u64, key: K) {
+    if s.idle_ns == 0 || s.changes.contains(key) { return }
+    let .Some(at) = s.index.get_cloned(key) else { return }
+    let taken = std.mem.replace(mut s.slots[at], .None)
+    let .Some(slot) = move taken else { return }
+    if !slot.watched { s.idle.push(IdleCheck { at: std.num.max(slot.last + s.idle_ns, now), owner: Owner { slot: at, life: slot.life } }) }
+    slot.watched = true
+    put<K, A, M, J>(mut s.slots, at, .Some(move slot))
+}
+
+/// Whether the actor at `at` is saved as it is now. If not, and nothing is under way, starts a save.
+priv fn shard_is_safe<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable, J>(mut s: Shard<K, A, M, J>, at: u64) -> bool {
+    let (key, clean): (K, bool) = match s.slots.view_linear()[at] {
+        .Some(slot) => (slot.key.clone(), slot.clean == .Some(slot.version)),
+        .None => return true,
+    }
+    if s.changes.contains(key) { return false }
+    if !clean { shard_change(mut s, key, .Save, []) }
+    clean
+}
+
 /// Drops every actor and refuses everything still waiting. Returns how many actors there were.
 priv fn shard_close<K, A: ?Discard + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(move s: Shard<K, A, M, J>) -> u64 {
-    let Shard { index, slots, stopped, ctx, .. } = move s
+    let Shard { index, slots, stopped, chores, ctx, .. } = move s
+    let _ = queue_into_parts(move chores)
     let Context { out, jobs, waiting, .. } = move ctx
     Vec.drain_with(move slots) { move o => match move o { .Some(slot) => slot_close<K, A, M, J>(move slot), .None => () } }
     Vec.drain_with(move stopped) { move slot => slot_close<K, A, M, J>(move slot) }
@@ -221,7 +294,7 @@ priv fn outgoing_refuse<K, M: ?Discard + Message>(move o: Outgoing<K, M>) {
 }
 
 priv fn slot_close<K, A: ?Discard + Actor<K, M, J>, M: ?Discard, J>(move slot: Slot<K, A>) {
-    let Slot { key: _, state, life: _, mine: _, last: _ } = move slot
+    let Slot { state, .. } = move slot
     Actor.close<A>(move state)
 }
 

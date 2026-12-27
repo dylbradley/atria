@@ -150,6 +150,10 @@ fn publish(move p: Publish) -> RoomMsg needs { http.SseHub } {
     .Sent
 }
 
+fn publishers(team: atria.Team<str, RoomMsg, Publish>) needs { std.tasks.Tasks, http.SseHub } {
+    team.work(2) { move p => publish(move p) }
+}
+
 /// Serves `rooms` on `port` until Ctrl-C. Returns the program's exit status.
 fn serve(rooms: atria.System<str, RoomMsg, Publish>, signals: std.sys.SignalWatcher, port: u16, page: str) -> u8
     needs { std.tasks.Tasks, http.SseHub, http.Ticker, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
@@ -168,14 +172,12 @@ fn serve(rooms: atria.System<str, RoomMsg, Publish>, signals: std.sys.SignalWatc
         provide { Back(rooms), Front(rooms, departures, page, first), http.WorkerLane.FromPool(pool) } {
             scope {
                 let readers = fork { pool.run() }
-                let senders = fork { std.tasks.for_n_bounded(2, 2) { _ => rooms.work() { move p => publish(move p) } } }
                 let usher = fork { see_out(rooms, departures) }
                 defer {
                     std.sync.Channel.close(departures)
                     std.tasks.Task.join_ok(move usher)
                     pool.close()
                     std.tasks.Task.join_ok(move readers)
-                    std.tasks.Task.cancel(move senders)
                 }
                 server.run_on_signals(signals)?
             }
@@ -205,6 +207,6 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
         // Before `run`: threads that already exist would still die of Ctrl-C.
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer signals.close() ?? ()
-        atria.run<Room, str, RoomMsg, Publish, u8>(.{}) { rooms => serve(rooms, signals, port, page) }
+        atria.run_with<Room, str, RoomMsg, Publish, u8>(.{}, { team => publishers(team) }) { rooms => serve(rooms, signals, port, page) }
     }
 }

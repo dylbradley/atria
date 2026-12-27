@@ -124,23 +124,26 @@ test "the room answers what it should, and reads back what was said" {
     assert r.is_proved()
 }
 
+fn listen(team: atria.Team<str, RoomMsg, Publish>, heard: std.sync.Channel<Publish>) needs { std.tasks.Tasks } {
+    team.work(1) { move p =>
+        let _ = heard.try_send(move p)
+        RoomMsg.Sent
+    }
+}
+
 // The stories above can't see what is published, so this one runs the rooms for real.
 test "every line goes out once, with the number of the room it is from" {
     let heard: std.sync.Channel<Publish> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move heard)
     let out = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        atria.run<Room, str, RoomMsg, Publish, Vec<str>>(.{}) { rooms =>
+        atria.run_with<Room, str, RoomMsg, Publish, Vec<str>>(.{}, { team => listen(team, heard) }) { rooms =>
             let out: Vec<str> = []
-            scope {
-                let helper = fork { rooms.work() { move p => { let _ = heard.try_send(move p); RoomMsg.Sent } } }
-                assert (try rooms.tell("lobby", .Open { visit: 7, name: "Ana" })).is_ok()
-                assert (try rooms.tell("attic", .Open { visit: 8, name: "Ben" })).is_ok()
-                let said = try rooms.ask("lobby", std.time.millis(1_000)) { move reply => RoomMsg.Say { name: "Ana", text: "hi", reply } }
-                assert said.ok() == .Some(true)
-                for _ in 0..3 {
-                    if (try heard.recv()) is .Ok(p) { out.push("${p.room} ${p.life} ${p.line.number} ${p.line.from} ${p.line.text}") }
-                }
-                std.tasks.Task.cancel(move helper)
+            assert (try rooms.tell("lobby", .Open { visit: 7, name: "Ana" })).is_ok()
+            assert (try rooms.tell("attic", .Open { visit: 8, name: "Ben" })).is_ok()
+            let said = try rooms.ask("lobby", std.time.millis(1_000)) { move reply => RoomMsg.Say { name: "Ana", text: "hi", reply } }
+            assert said.ok() == .Some(true)
+            for _ in 0..3 {
+                if (try heard.recv()) is .Ok(p) { out.push("${p.room} ${p.life} ${p.line.number} ${p.line.from} ${p.line.text}") }
             }
             out
         }

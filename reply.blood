@@ -6,6 +6,8 @@ pub linear struct Reply<R> { priv to: Caller<R> }
 
 priv linear enum Caller<R> {
     Waiting { sink: std.sync.Sink<R> },
+    /// One of the [[Questions]] of a caller.
+    Ticket { slot: u64, id: u64, fate: std.sync.Shared<std.sync.Atomic<u8>>, sink: std.sync.Sink<Heard<R>> },
     /// A caller in [[explore]], which keeps answers as text so that one test can ask different things.
     Pretend { sink: std.sync.Sink<str> },
 }
@@ -18,6 +20,14 @@ pub fn Reply.send<R: std.Portable + std.Show>(move r: Reply<R>, move value: R) -
         .Waiting { sink } => {
             let sent = sink.try_send(move value).is_ok()
             std.sync.Sink.release(move sink)
+            sent
+        }
+        .Ticket { slot, id, fate, sink } => {
+            // The caller gives up the same way, so only one of us can.
+            let (_, sent) = fate.with { f => f.compare_exchange(TAKEN, ANSWERED, .AcqRel, .Acquire) }
+            if sent { let _ = sink.try_send(Heard { slot, id, said: .Some(value) }) }
+            std.sync.Sink.release(move sink)
+            std.sync.Shared.release_atomic(move fate)
             sent
         }
         .Pretend { sink } => {
@@ -33,6 +43,12 @@ pub fn Reply.refuse<R: std.Portable>(move r: Reply<R>) {
     let Reply { to } = move r
     match move to {
         .Waiting { sink } => std.sync.Sink.release(move sink),
+        .Ticket { slot, id, fate, sink } => {
+            let gone = fate.with { f => f.load(.Acquire) } == ABANDONED
+            if !gone { let _ = sink.try_send(Heard { slot, id, said: .None }) }
+            std.sync.Sink.release(move sink)
+            std.sync.Shared.release_atomic(move fate)
+        }
         .Pretend { sink } => std.sync.Sink.release(move sink),
     }
 }

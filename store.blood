@@ -1,0 +1,154 @@
+/// Where saved actors are kept.
+namespace atria
+
+/// Why a [[Store]] couldn't do it.
+@derive(Eq, Show)
+pub struct StoreError { pub why: str }
+
+/// Keeps the text of saved actors by key, written with `std.Show`. Write a layer over your files or
+/// database and provide it around [[run_saved]].
+///
+/// Several calls can run at once, but never two for the same key. [[Store.save]] must be all or nothing:
+/// if your program dies halfway, the old text should still be there. For a file, that means writing a new
+/// one and renaming it.
+pub shareable service Store {
+    /// The text kept at `key`, or `.None` if there is none. If this fails, the messages waiting for the
+    /// actor are refused.
+    fn load(key: str) -> Option<str> fails { StoreError };
+    /// Keeps `text` at `key`, replacing what was there. Return once it is safe.
+    fn save(key: str, text: str) fails { StoreError };
+    /// Drops what is kept at `key`, if anything.
+    fn erase(key: str) fails { StoreError };
+}
+
+/// Keeps everything in memory, for tests.
+pub layer Store.Memory: Store {
+    let kept: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new(Map.new())
+    fn load(key: str) -> Option<str> { kept.with { all => all.get_cloned(key) } }
+    fn save(key: str, text: str) { kept.with { mut all => { let _ = all.insert(key.clone(), text.clone()) } } }
+    fn erase(key: str) { kept.with { mut all => { let _ = all.remove(key) } } }
+}
+
+/// Something for the [[Store]] to do. Never more than one at a time for a key.
+priv enum Chore<K> { Load { key: K }, Save { key: K, text: str }, Erase { key: K } }
+
+/// What is to be done with an actor's saved copy next.
+@derive(Copy, Eq)
+priv enum Write { Save, Erase }
+
+/// A saved copy that is being changed. `owner` is the actor as it was at `version`, if it is a save, and
+/// `waiting` are the messages to deliver once it is safe. `kept` is whether there is a copy after it. `next` is what to do after that, and `then` its
+/// messages.
+priv struct Change { doing: Write, owner: Option<Owner>, version: u64, kept: bool, waiting: Vec<Pending>, next: Option<Write>, then: Vec<Pending> }
+
+/// How long to wait before trying a failed save again.
+priv const AGAIN_NS: u64 = 1_000_000_000
+
+@derive(Copy) priv struct Again<K> { at: u64, key: K }
+
+/// Changes the saved copy at `key`, after whatever is under way there.
+priv fn shard_change<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable, J>(mut s: Shard<K, A, M, J>, key: K, want: Write, move then: Vec<Pending>) {
+    let under_way = s.changes.remove(key)
+    let .Some(c) = move under_way else {
+        shard_write(mut s, key, want, move then)
+        return
+    }
+    c.next = .Some(want)
+    for p in then { c.then.push(p) }
+    s.changes.insert(key.clone(), move c)
+}
+
+/// Sends out a change, when nothing is under way at `key`. Does nothing if there is nothing to keep or erase.
+priv fn shard_write<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable, J>(mut s: Shard<K, A, M, J>, key: K, want: Write, move waiting: Vec<Pending>) {
+    let owner: Option<Owner> = .None
+    let version: u64 = 0
+    let text: Option<str> = .None
+    if want is .Save {
+        if s.index.get_cloned(key) is .Some(at) {
+            let taken = std.mem.replace(mut s.slots[at], .None)
+            if move taken is .Some(slot) {
+                text = Actor.save<A>(slot.state)
+                version = slot.version
+                owner = .Some(Owner { slot: at, life: slot.life })
+                let nothing = text.is_none() && !slot.stored && waiting.len() == 0
+                if nothing { slot.clean = .Some(version) }
+                if text.is_some() { slot.stored = true }
+                put<K, A, M, J>(mut s.slots, at, .Some(move slot))
+                if nothing { return }
+            }
+        }
+    }
+    s.changes.insert(key.clone(), Change { doing: want, owner, version, kept: text.is_some(), waiting, next: .None, then: [] })
+    queue_push(mut s.chores, if move text is .Some(t) { Chore.Save { key: key.clone(), text: t } } else { Chore.Erase { key: key.clone() } })
+}
+
+/// The change under way at `key` is done, or failed and has to be tried again.
+priv fn shard_changed<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(mut s: Shard<K, A, M, J>, now: u64, key: K, ok: bool) {
+    let done = s.changes.remove(key)
+    let .Some(c) = move done else { return }
+    if !ok {
+        s.failed += 1
+        for p in c.then { c.waiting.push(p) }
+        let next = c.next ?? c.doing
+        s.changes.insert(key.clone(), Change { doing: next, owner: .None, version: 0, kept: false, waiting: [], next: .Some(next), then: c.waiting.clone() })
+        s.again.push(Again { at: now + AGAIN_NS, key: key.clone() })
+        return
+    }
+    // Whoever lives there now, which may be a new actor.
+    if s.index.get_cloned(key) is .Some(at) {
+        let taken = std.mem.replace(mut s.slots[at], .None)
+        if move taken is .Some(slot) {
+            slot.stored = c.kept
+            if c.owner is .Some(owner) { if owner.life == slot.life { slot.clean = .Some(c.version) } }
+            put<K, A, M, J>(mut s.slots, at, .Some(move slot))
+        }
+    }
+    if c.next is .Some(want) { shard_write(mut s, key, want, c.then.clone()) }
+    shard_watch(mut s, now, key)
+    if s.closing { return }
+    for p in c.waiting { let _ = shard_ring(mut s, now, p) }
+}
+
+/// Tries again what failed a while ago. Returns when to look again.
+priv fn shard_again<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable, J>(mut s: Shard<K, A, M, J>, now: u64) -> Option<u64> {
+    let soon: Option<u64> = .None
+    let i: u64 = 0
+    while i < s.again.len() {
+        let at = s.again[i].at
+        if at > now {
+            soon = .Some(std.num.min(soon ?? at, at))
+            i += 1
+            continue
+        }
+        let due = s.again.try_remove(i)
+        let .Some(a) = move due else { break }
+        let failed = s.changes.remove(a.key)
+        if move failed is .Some(c) { shard_write(mut s, a.key, c.next ?? c.doing, c.then.clone()) }
+        shard_watch(mut s, now, a.key)
+    }
+    soon
+}
+
+/// Whether a message for `key` must wait until its actor is loaded.
+priv fn shard_must_load<K: std.Eq + std.Hash, A: ?Discard, M: ?Discard + std.Storable, J>(s: Shard<K, A, M, J>, key: K) -> bool {
+    // With no actor there, a change can only be the erasing of the last one.
+    s.ctx.saving && !s.index.contains(key) && !s.changes.contains(key)
+}
+
+/// Brings back the actor at `key`. Returns `false` if it can't read what was saved.
+priv fn shard_load<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable, J>(mut s: Shard<K, A, M, J>, now: u64, key: K, text: str) -> bool {
+    let .Some(state) = Actor.load<A>(key, text) else { return false }
+    shard_add(mut s, now, key.clone(), move state, true)
+    true
+}
+
+/// Saves every actor that has changed since it was last saved.
+priv fn shard_save_all<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable, J>(mut s: Shard<K, A, M, J>) {
+    for key in shard_unsaved(s) { shard_change(mut s, key.clone(), .Save, []) }
+}
+
+priv fn shard_unsaved<K: std.Clone + std.Storable, A: ?Discard, M: ?Discard + std.Storable, J>(s: Shard<K, A, M, J>) -> Vec<K> {
+    let keys: Vec<K> = []
+    for slot in s.slots.view_linear() { if slot is .Some(x) { if x.clean != .Some(x.version) { keys.push(x.key.clone()) } } }
+    keys
+}

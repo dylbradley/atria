@@ -1,0 +1,407 @@
+namespace atria
+
+/// Beans in a jar. The jar is saved when asked to, and when it is forgotten.
+linear enum JarMsg {
+    Put { beans: u64 },
+    /// Answers with how many there are, once that is saved.
+    PutSafely { beans: u64, reply: Reply<u64> },
+    /// Answers first and saves later.
+    PutHastily { beans: u64, reply: Reply<u64> },
+    Safe { beans: u64, reply: Reply<u64> },
+    Save,
+    Look { reply: Reply<u64> },
+    /// Puts one in after a job of `ms`.
+    Cook { ms: u64 },
+    /// Puts one in after `ms`, and again if `forever`.
+    Later { ms: i64, forever: bool },
+    /// Puts one in, and passes the message on to the next jar `left` more times.
+    Pass { left: u64 },
+    Smash,
+}
+
+impl Message for JarMsg {
+    fn refuse(move m: JarMsg) {
+        match move m {
+            .PutSafely { beans: _, reply } | .PutHastily { beans: _, reply } | .Safe { beans: _, reply } => reply.refuse(),
+            .Look { reply } => reply.refuse(),
+            .Put { beans: _ } => (),
+            .Cook { ms: _ } => (),
+            .Later { .. } => (),
+            .Pass { left: _ } => (),
+            .Save | .Smash => (),
+        }
+    }
+}
+
+@derive(Copy)
+struct Jar { key: u64, beans: u64 }
+
+impl Actor<u64, JarMsg, u64> for Jar {
+    fn create(key: u64, first: JarMsg) -> Option<Jar> { .Some(Jar { key, beans: 0 }) }
+    fn handle(mut me: Jar, mut ctx: Context<u64, JarMsg, u64>, move msg: JarMsg) {
+        match move msg {
+            .Put { beans } => me.beans += beans,
+            .PutSafely { beans, reply } => {
+                me.beans += beans
+                ctx.save_then(.Safe { beans: me.beans, reply })
+            }
+            .PutHastily { beans, reply } => {
+                me.beans += beans
+                ctx.save()
+                let _ = reply.send(me.beans)
+            }
+            .Safe { beans, reply } => { let _ = reply.send(beans) },
+            .Save => ctx.save(),
+            .Look { reply } => { let _ = reply.send(me.beans) },
+            .Cook { ms } => { let _ = try ctx.start(ms) },
+            .Later { ms, forever } => {
+                let _ = ctx.after(std.time.millis(ms), if forever { JarMsg.Later { ms, forever } } else { JarMsg.Put { beans: 1 } })
+                if forever { me.beans += 1 }
+            }
+            .Pass { left } => {
+                me.beans += 1
+                if left > 0 { ctx.tell(me.key + 1, .Pass { left: left - 1 }) ?? () }
+            }
+            .Smash => ctx.stop(),
+        }
+    }
+    fn close(move me: Jar) {}
+    fn save(me: Jar) -> Option<str> { if me.beans == 0 { .None } else { .Some("${me.beans}") } }
+    fn load(key: u64, saved: str) -> Option<Jar> {
+        let beans = (try std.num.parse_u64(saved)).ok() ?? return .None
+        .Some(Jar { key, beans })
+    }
+}
+
+/// A store that can be slow or fail, and that notices two calls at once for one key.
+struct Rig {
+    kept: std.sync.Mutex<Map<str, str>>,
+    log: std.sync.Mutex<Vec<str>>,
+    busy: std.sync.Mutex<Vec<str>>,
+    clashes: std.sync.Atomic<u64>,
+    slow_ms: std.sync.Atomic<u64>,
+    /// How many of the next saves, erasures and loads fail.
+    bad_saves: std.sync.Atomic<u64>,
+    bad_loads: std.sync.Atomic<u64>,
+}
+
+fn rig_new(slow_ms: u64, bad_saves: u64) -> Rig {
+    Rig {
+        kept: std.sync.Mutex.new(Map.new()), log: std.sync.Mutex.new([]), busy: std.sync.Mutex.new([]), clashes: std.sync.Atomic.new(0),
+        slow_ms: std.sync.Atomic.new(slow_ms), bad_saves: std.sync.Atomic.new(bad_saves), bad_loads: std.sync.Atomic.new(0),
+    }
+}
+
+fn rig_release(move r: Rig) {
+    let Rig { kept, log, busy, .. } = move r
+    let _ = std.sync.Mutex.into_inner(move kept)
+    let _ = std.sync.Mutex.into_inner(move log)
+    let _ = std.sync.Mutex.into_inner(move busy)
+}
+
+fn rig_kept(r: Rig, key: str) -> Option<str> { r.kept.with { all => all.get_cloned(key) } }
+
+fn rig_log(r: Rig) -> Vec<str> { r.log.with { all => all.clone() } }
+
+fn rig_call(r: Rig, what: str, key: str, bad: std.sync.Atomic<u64>) -> bool needs { std.sys.Clock } {
+    let alone = r.busy.with { mut all =>
+        let alone = !all.any({ k => k == key })
+        all.push(key.clone())
+        alone
+    }
+    if !alone { let _ = r.clashes.fetch_add(1, .AcqRel) }
+    let ms = r.slow_ms.load(.Acquire)
+    if ms > 0 { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+    r.busy.with { mut all => all.retain { k => k != key } }
+    let fails = bad.load(.Acquire) > 0
+    if fails { let _ = bad.fetch_sub(1, .AcqRel) }
+    r.log.with { mut all => all.push(if fails { "$what $key failed" } else { "$what $key" }) }
+    !fails
+}
+
+layer Rigged(rig: Rig): Store needs { std.sys.Clock } {
+    fn load(key: str) -> Option<str> fails { StoreError } {
+        if !rig_call(rig, "load", key, rig.bad_loads) { fail StoreError { why: "rigged" } }
+        rig_kept(rig, key)
+    }
+    fn save(key: str, text: str) fails { StoreError } {
+        if !rig_call(rig, "save", key, rig.bad_saves) { fail StoreError { why: "rigged" } }
+        rig.kept.with { mut all => { let _ = all.insert(key.clone(), text.clone()) } }
+    }
+    fn erase(key: str) fails { StoreError } {
+        if !rig_call(rig, "erase", key, rig.bad_saves) { fail StoreError { why: "rigged" } }
+        rig.kept.with { mut all => { let _ = all.remove(key) } }
+    }
+}
+
+fn cooks(team: Team<u64, JarMsg, u64>) needs { std.tasks.Tasks, std.sys.Clock } {
+    team.work(2) { move ms =>
+        wait(ms.to_i64())
+        JarMsg.Put { beans: 1 }
+    }
+}
+
+fn shop<R: std.Storable>(rig: Rig, config: Config, body: |System<u64, JarMsg, u64>| -> R from {}) -> R needs { std.tasks.Tasks, std.sys.Clock } {
+    provide { Rigged(rig) } { run_saved<Jar, u64, JarMsg, u64, R>(config, { team => cooks(team) }) { jars => body(jars) } }
+}
+
+fn look(jars: System<u64, JarMsg, u64>, key: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    jars.ask(key, std.time.millis(60_000)) { move reply => JarMsg.Look { reply } }?
+}
+
+test "a jar is saved before it is forgotten, and comes back" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let rig = rig_new(5, 0)
+        defer rig_release(move rig)
+        let got = shop<Result<(u64, u64, u64), Error>>(rig, Config { idle: std.time.millis(100) }) { jars =>
+            try {
+                jars.tell(1, .Put { beans: 3 })?
+                wait(500)
+                let asleep = jars.stats().actors
+                let first = look(jars, 1)?
+                jars.tell(1, .Put { beans: 1 })?
+                wait(500)
+                (asleep, first, look(jars, 1)?)
+            }
+        }
+        assert got? == (0, 3, 4)
+        // The last one is the end: a jar that handled anything is saved again.
+        assert rig_log(rig) == ["load 1", "save 1", "load 1", "save 1", "load 1", "save 1"]
+    }
+}
+
+test "jars that changed are saved at the end, and only those" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let rig = rig_new(5, 0)
+        defer rig_release(move rig)
+        for round in 1..=2 {
+            let got = shop<Result<u64, Error>>(rig, .{}) { jars =>
+                try {
+                    // Sent and not waited for, though its jar must be loaded first.
+                    for i in 0..20 { jars.tell(i, .Put { beans: i })? }
+                    0
+                }
+            }
+            assert got? == 0
+            for i in 1..20 { assert rig_kept(rig, "$i") == .Some("${i * round}") }
+            // Empty, so there is nothing to keep.
+            assert rig_kept(rig, "0") == .None
+        }
+        assert rig.clashes.load(.Acquire) == 0
+        rig.log.with { mut all => all.clear() }
+        // This one only looks.
+        let seen = shop<Result<u64, Error>>(rig, .{}) { jars => try look(jars, 7) }
+        assert seen? == 14
+        assert !rig_log(rig).any({ line => line == "erase 7" })
+    }
+}
+
+test "saves of one jar never overlap, and the last one stays" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let rig = rig_new(10, 0)
+        defer rig_release(move rig)
+        let got = shop<Result<(u64, Option<str>), Error>>(rig, Config { keepers: 8 }) { jars =>
+            try {
+                for i in 0..30 {
+                    jars.tell(1, .Put { beans: 1 })?
+                    jars.tell(1, .Save)?
+                    if i % 3 == 0 { wait(4) }
+                }
+                let safe = jars.ask(1, std.time.millis(1000)) { move reply => JarMsg.PutSafely { beans: 1, reply } }?
+                (safe, rig_kept(rig, "1"))
+            }
+        }
+        assert got? == (31, .Some("31"))
+        assert rig.clashes.load(.Acquire) == 0
+        // Those asked for while one was under way become one.
+        assert rig_log(rig).len() < 20
+    }
+}
+
+test "a save that fails is tried again, and only then is it called safe" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let rig = rig_new(0, 2)
+        defer rig_release(move rig)
+        let got = shop<Result<(u64, u64, u64), Error>>(rig, .{}) { jars =>
+            try {
+                let start = std.sys.Clock.now()
+                let safe = jars.ask(1, std.time.millis(10_000)) { move reply => JarMsg.PutSafely { beans: 5, reply } }?
+                (safe, elapsed_ms(start) / 1000, jars.stats().failed_saves)
+            }
+        }
+        assert got? == (5, 2, 2)
+        assert rig_kept(rig, "1") == .Some("5")
+    }
+}
+
+test "a jar whose save failed is still forgotten once it works" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let rig = rig_new(1, 3)
+        defer rig_release(move rig)
+        let got = shop<Result<(u64, u64), Error>>(rig, Config { idle: std.time.millis(50) }) { jars =>
+            try {
+                jars.tell(1, .Put { beans: 2 })?
+                wait(1500)
+                let kept = jars.stats().actors
+                wait(5000)
+                (kept, jars.stats().actors)
+            }
+        }
+        assert got? == (1, 0)
+        assert rig_kept(rig, "1") == .Some("2")
+    }
+}
+
+test "a jar that can't be loaded is refused, and what was saved stays" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let rig = rig_new(1, 0)
+        defer rig_release(move rig)
+        rig.kept.with { mut all =>
+            let _ = all.insert("1", "a cat got in")
+            let _ = all.insert("2", "8")
+        }
+        rig.bad_loads.store(1, .Release)
+        let got = shop<(Result<u64, Error>, Result<u64, Error>, Result<u64, Error>, u64)>(rig, .{}) { jars =>
+            let down = try look(jars, 2)
+            let unreadable = try look(jars, 1)
+            (down, unreadable, try look(jars, 2), jars.stats().dropped)
+        }
+        assert got == (.Err(.Unavailable), .Err(.Unavailable), .Ok(8), 2)
+        assert rig_kept(rig, "1") == .Some("a cat got in")
+    }
+}
+
+test "a jar being loaded holds up only its own messages, and keeps them in order" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let rig = rig_new(100, 0)
+        defer rig_release(move rig)
+        rig.kept.with { mut all => { let _ = all.insert("1", "10") } }
+        let got = shop<Result<(u64, u64, u64), Error>>(rig, Config { workers: 1, mailbox: 4 }) { jars =>
+            try {
+                let _ = look(jars, 2)?
+                let start = std.sys.Clock.now()
+                jars.tell(1, .Put { beans: 1 })?
+                jars.tell(1, .Smash)?
+                jars.tell(1, .Put { beans: 5 })?
+                let _ = look(jars, 2)?
+                let neighbour = elapsed_ms(start)
+                for _ in 0..20 { jars.tell_within(1, std.time.millis(1000), .Put { beans: 1 })? }
+                (neighbour, look(jars, 1)?, jars.stats().dropped)
+            }
+        }
+        assert got? == (0, 25, 0)
+        assert rig_kept(rig, "1") == .Some("25")
+    }
+}
+
+test "a smashed jar stays smashed, even if the store is down for a while" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let rig = rig_new(20, 0)
+        defer rig_release(move rig)
+        let got = shop<Result<(u64, u64), Error>>(rig, Config { idle: std.time.millis(100) }) { jars =>
+            try {
+                let _ = jars.ask(1, std.time.millis(1000)) { move reply => JarMsg.PutSafely { beans: 9, reply } }?
+                rig.bad_saves.store(2, .Release)
+                jars.tell(1, .Smash)?
+                // A new jar, which stays empty and so has nothing to save.
+                let fresh = look(jars, 1)?
+                wait(5000)
+                (jars.stats().actors, fresh + look(jars, 1)?)
+            }
+        }
+        assert got? == (0, 0)
+        assert rig_kept(rig, "1") == .None
+        assert rig.clashes.load(.Acquire) == 0
+    }
+}
+
+test "the last save is tried once, or for as long as there is time to finish" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        for saved in [false, true] {
+            let ms: i64 = if saved { 5_000 } else { 0 }
+            let rig = rig_new(1, 2)
+            defer rig_release(move rig)
+            let start = std.sys.Clock.now()
+            let sent = shop<bool>(rig, Config { finish: std.time.millis(ms) }) { jars => (try jars.tell(1, .Put { beans: 1 })).is_ok() }
+            assert sent
+            assert rig_kept(rig, "1").is_some() == saved
+            assert rig_log(rig).len() == if saved { 4 } else { 2 }
+            assert elapsed_ms(start) < 2_500
+        }
+    }
+}
+
+fn saver(rig: Rig) -> u64 needs { std.tasks.Tasks, std.sys.Clock } {
+    shop<u64>(rig, Config { workers: 1, mailbox: 1 }) { jars =>
+        let _ = try jars.tell(1, .Put { beans: 1 })
+        wait(1)
+        let _ = try jars.tell(2, .Put { beans: 1 })
+        // Cancelling ends this wait, and then the rest has to stop by itself.
+        look(jars, 2) ?? 7
+    }
+}
+
+test "cancelling ends it, even with a full house waiting for the store" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let rig = rig_new(200, 0)
+        defer rig_release(move rig)
+        let start = std.sys.Clock.now()
+        scope {
+            let task = fork { saver(rig) }
+            wait(50)
+            std.tasks.Task.cancel(move task)
+        }
+        assert elapsed_ms(start) < 1_000
+    }
+}
+
+test "without a store, a promise to save is refused" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run_with<Jar, u64, JarMsg, u64, Result<u64, Error>>(.{}, { team => cooks(team) }) { jars =>
+            jars.tell(1, .Save) ?? ()
+            try { jars.ask(1, std.time.millis(100)) { move reply => JarMsg.PutSafely { beans: 1, reply } }? }
+        }
+        assert got == .Err(.Refused)
+    }
+}
+
+/// Starts something of every kind, and ends at once. Returns the beans saved and the time it took.
+fn hurry(finish_ms: i64) -> (u64, u64) needs { std.tasks.Tasks, std.sys.Clock } {
+    let rig = rig_new(1, 0)
+    defer rig_release(move rig)
+    let start = std.sys.Clock.now()
+    let sent = shop<bool>(rig, Config { workers: 3, finish: std.time.millis(finish_ms) }) { jars =>
+        let a = try jars.tell(100, .Pass { left: 50 })
+        let b = try jars.tell(1, .Later { ms: 300, forever: false })
+        for i in 0..6 { let _ = try jars.tell(10 + i, .Cook { ms: 100 }) }
+        a.is_ok() && b.is_ok()
+    }
+    assert sent
+    let beans: u64 = 0
+    for key in 0..200 { beans += (try std.num.parse_u64(rig_kept(rig, "$key") ?? "0")).ok() ?? 0 }
+    (beans, elapsed_ms(start))
+}
+
+test "with time to finish, messages, jobs and timers are all seen to" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (beans, ms) = hurry(10_000)
+        // 51 passed on, 1 later and 6 cooked, by two cooks in 300 ms.
+        assert beans == 58
+        // It didn't sit out the time.
+        assert ms >= 300 && ms < 400
+        let (fewer, sooner) = hurry(150)
+        assert fewer == 53
+        assert sooner >= 150 && sooner < 300
+    }
+}
+
+test "an actor that never rests doesn't hold up the end for longer than allowed" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let start = std.sys.Clock.now()
+        let sent = run_with<Jar, u64, JarMsg, u64, bool>(Config { finish: std.time.millis(1_000) }, { team => cooks(team) }) { jars =>
+            (try jars.tell(1, .Later { ms: 7, forever: true })).is_ok()
+        }
+        assert sent
+        assert elapsed_ms(start) >= 990 && elapsed_ms(start) < 1_100
+    }
+}

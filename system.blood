@@ -13,20 +13,108 @@ priv const QUEUED: u8 = 0
 priv const TAKEN: u8 = 1
 priv const ABANDONED: u8 = 2
 priv const DECLINED: u8 = 3
+/// Only for [[Questions]]. [[System.ask]] looks in its channel instead.
+priv const ANSWERED: u8 = 4
 
 priv linear enum Envelope<K, M> {
     Tell { key: K, msg: M },
     Ask { key: K, msg: M, fate: std.sync.Shared<std.sync.Atomic<u8>> },
+    /// From another actor.
+    Relay { key: K, msg: M },
+    /// A job is done.
     Done { pending: Pending, msg: M },
+    /// The [[Store]] was asked for an actor. `ok` is whether it could tell.
+    Loaded { key: K, ok: bool, text: Option<str> },
+    /// The [[Store]] was told to save or erase an actor.
+    Changed { key: K, ok: bool },
+    /// Look around: something changed that isn't a message.
+    Nudge,
 }
 
 priv struct Assigned<J> { worker: u64, pending: Pending, job: J }
 
+priv struct Errand<K> { worker: u64, chore: Chore<K> }
+
+/// How many counters keep track of who has messages waiting, per worker.
+priv const SEATS: u64 = 4096
+
+/// What a worker tells the outside. Only the worker sets its own dials, but for `Full`.
+@derive(Copy)
+priv enum Dial {
+    Actors,
+    Handled,
+    Dropped,
+    Overloaded,
+    FailedSaves,
+    /// Messages turned away at the door.
+    Full,
+    /// For [[system_finish]]: what the worker sent to workers, helpers and keepers, what it got from them
+    /// and is quite done with, and whether it has nothing of its own left to do.
+    Sent,
+    Got,
+    Quiet,
+}
+
+/// Dials per worker, a few of them unused, so that no two workers write to the same cache line.
+priv const DIALS: u64 = 16
+
+priv fn dial_place(worker: u64, d: Dial) -> u64 {
+    worker * DIALS + (match d { .Actors => 0, .Handled => 1, .Dropped => 2, .Overloaded => 3, .FailedSaves => 4, .Full => 5, .Sent => 6, .Got => 7, .Quiet => 8 })
+}
+
+priv fn dial_read(dials: Vec<std.sync.Atomic<u64>>, worker: u64, d: Dial) -> u64 { dials[dial_place(worker, d)].load(.Acquire) }
+
+priv fn dial_set(dials: Vec<std.sync.Atomic<u64>>, worker: u64, d: Dial, to: u64) { dials[dial_place(worker, d)].store(to, .Release) }
+
+priv fn dial_sum(dials: Vec<std.sync.Atomic<u64>>, workers: u64, d: Dial) -> u64 {
+    let sum: u64 = 0
+    for i in 0..workers { sum += dial_read(dials, i, d) }
+    sum
+}
+
+/// How a [[System]] is doing. Each number is right, but they aren't all from the same instant.
+@derive(Eq, Show)
+pub struct Stats {
+    /// Actors in memory.
+    pub actors: u64,
+    /// Messages handled since the start, among them timers and the results of jobs.
+    pub handled: u64,
+    /// Messages waiting in all mailboxes, and in the fullest one.
+    pub waiting: u64,
+    pub fullest: u64,
+    /// Jobs waiting for a helper.
+    pub jobs_waiting: u64,
+    /// Messages from outside turned away because a mailbox, or an actor's share of one, was full. The
+    /// sender was told, or is still trying: each try counts.
+    pub full: u64,
+    /// Messages thrown away because [[Actor.create]] wanted no actor for them, or its saved copy couldn't
+    /// be loaded. Only the sender of an `ask` hears of it.
+    pub dropped: u64,
+    /// Requests of handlers turned down as [[Overloaded]].
+    pub overloaded: u64,
+    /// Saves that failed. Each is tried again.
+    pub failed_saves: u64,
+}
+
 /// Running actors, lent to the `body` of [[run]]. Tasks forked inside may share it, and so may a layer of
 /// a `shareable` service, such as a web server's request handler.
 pub struct System<K, M, J> {
+    priv team: Team<K, M, J>,
+    priv workers: u64,
+    /// [[DIALS]] for each worker, and a last one for when to stop at the latest, once `body` has returned.
+    /// Zero before that.
+    priv dials: Vec<std.sync.Atomic<u64>>,
+    /// How many messages wait for the actors at each seat, worker by worker.
+    priv seats: Vec<std.sync.Atomic<u32>>,
+    priv per_actor: u64,
+    priv saving: bool,
+    priv errands: std.sync.Channel<Errand<K>>,
+}
+
+/// Where the jobs of a [[System]] are, lent to the helpers of [[run_with]].
+pub struct Team<K, M, J> {
     priv inboxes: Vec<std.sync.Channel<Envelope<K, M>>>,
-    /// One per worker, for a result whose helper was cancelled while the mailbox was full.
+    /// One per worker, for what mustn't wait for room in a mailbox.
     priv late: Vec<std.sync.Channel<Envelope<K, M>>>,
     priv jobs: std.sync.Channel<Assigned<J>>,
 }
@@ -35,20 +123,22 @@ pub struct System<K, M, J> {
 /// `body` can't fail; return a `Result` to report an [[Error]].
 ///
 /// Stopping handles the messages `body` had already sent. Whatever else is still waiting may be
-/// refused: timers, jobs, and messages between actors, even ones accepted earlier. If actors start
-/// jobs, `body` must run [[System.work]].
+/// refused: timers, jobs, and messages between actors, even ones accepted earlier. [[Config]] `finish`
+/// gives them time.
+///
+/// For actors that start jobs, use [[run_with]]. For actors that outlive the program, [[run_saved]].
 ///
 /// `body` runs on the caller's thread and may use any of its services. In exchange, Blood refuses
 /// `fork { run(..) }`. Put the call in a function of its own and fork that.
 @inline
-pub fn run<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable, M: ?Discard + std.Storable + std.Portable + Message, J: std.Portable, R: std.Storable>(
-    config: Config, body: |System<K, M, J>| -> R from {},
+pub fn run<A: ?Discard + std.Storable + Actor<K, M, NoWork>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable, M: ?Discard + std.Storable + std.Portable + Message, R: std.Storable>(
+    config: Config, body: |System<K, M, NoWork>| -> R from {},
 ) -> R needs { std.tasks.Tasks, std.sys.Clock } {
-    let sys: System<K, M, J> = system_new(std.num.max(config.workers, 1), config.mailbox, config.outbox)
+    let sys: System<K, M, NoWork> = system_new(config, false)
     let out = scope {
-        let crew = fork { crew<A, K, M, J>(config, sys.inboxes.view_linear(), sys.late.view_linear(), sys.jobs) }
+        let crew = fork { crew<A, K, M, NoWork>(config, sys) }
         let result = body(sys)
-        for inbox in sys.inboxes.view_linear() { std.sync.Channel.close(inbox) }
+        system_finish(sys, config)
         std.tasks.Task.join_ok(move crew)
         result
     }
@@ -56,49 +146,182 @@ pub fn run<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + s
     out
 }
 
-priv fn system_new<K: std.Portable, M: ?Discard + std.Portable, J: std.Portable>(workers: u64, mailbox: u64, outbox: u64) -> System<K, M, J> {
+/// Runs actors that start jobs, as [[run]] does, with `helpers` to carry the jobs out. It starts them
+/// before `body` and stops them after it.
+///
+/// Write the helpers as a function that calls [[Team.work]], and name it here. Blood refuses the call to
+/// `work` right here, saying that a block "is passed to a function whose body cannot be expanded":
+///
+/// ```blood
+/// fn translators(team: atria.Team<u64, RoomMsg, Translate>) needs { std.tasks.Tasks, http.Client } {
+///     team.work(4) { move t => translate(move t) }
+/// }
+///
+/// atria.run_with<Room, u64, RoomMsg, Translate, u8>(.{}, { team => translators(team) }) { rooms => .. }
+/// ```
+@inline
+pub fn run_with<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable, M: ?Discard + std.Storable + std.Portable + Message, J: std.Portable, R: std.Storable>(
+    config: Config, helpers: |Team<K, M, J>| -> () from {}, body: |System<K, M, J>| -> R from {},
+) -> R needs { std.tasks.Tasks, std.sys.Clock } {
+    let sys: System<K, M, J> = system_new(config, false)
+    let out = scope {
+        let crew = fork { crew<A, K, M, J>(config, sys) }
+        // In a scope of their own, as cancelling a task cancels all the others in its scope.
+        let result = scope {
+            let team = fork { helpers(sys.team) }
+            let result = body(sys)
+            system_finish(sys, config)
+            std.tasks.Task.cancel(move team)
+            result
+        }
+        std.tasks.Task.join_ok(move crew)
+        result
+    }
+    system_release(move sys)
+    out
+}
+
+/// Runs actors that are kept in a [[Store]], as [[run_with]] does. Pass [[no_helpers]] if they start no
+/// jobs.
+///
+/// The first message for an actor loads it, if it was saved before, with [[Actor.load]]. Other actors
+/// carry on meanwhile. An actor is saved with [[Actor.save]] when a handler calls [[Context.save]], when it
+/// has been idle long enough to be forgotten, and at the end if it changed. [[Context.stop]] erases it.
+///
+/// If the program dies, what changed since the last save is lost. So call [[Context.save]] after what
+/// matters, and answer with [[Context.save_then]] if you promise it is safe. Timers and jobs aren't saved:
+/// set them again in the first message after [[Actor.load]] if you need them.
+///
+/// At the end each save is tried once more at least, and until [[Config]] `finish` is over. One system at a
+/// time may use a store: two would overwrite each other.
+@inline
+pub fn run_saved<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable + std.Show, M: ?Discard + std.Storable + std.Portable + Message, J: std.Portable, R: std.Storable>(
+    config: Config, helpers: |Team<K, M, J>| -> () from {}, body: |System<K, M, J>| -> R from {},
+) -> R needs { std.tasks.Tasks, std.sys.Clock, Store } {
+    let sys: System<K, M, J> = system_new(config, true)
+    let out = scope {
+        let crew = fork { crew<A, K, M, J>(config, sys) }
+        let keepers = fork { keep_all(sys, std.num.max(config.keepers, 1)) }
+        // In a scope of their own, as cancelling a task cancels all the others in its scope.
+        let result = scope {
+            let team = fork { helpers(sys.team) }
+            let result = body(sys)
+            system_finish(sys, config)
+            std.tasks.Task.cancel(move team)
+            result
+        }
+        std.tasks.Task.join_ok(move crew)
+        // The workers were the last to need them.
+        std.sync.Channel.close(sys.errands)
+        std.tasks.Task.join_ok(move keepers)
+        result
+    }
+    system_release(move sys)
+    out
+}
+
+/// The helpers to give [[run_saved]] when there is no slow work.
+pub fn no_helpers<K, M: ?Discard>(team: Team<K, M, NoWork>) {}
+
+priv fn system_new<K: std.Portable, M: ?Discard + std.Portable, J: std.Portable>(config: Config, saving: bool) -> System<K, M, J> {
+    let workers = std.num.max(config.workers, 1)
     let inboxes: Vec<std.sync.Channel<Envelope<K, M>>> = Vec.new_linear()
     let late: Vec<std.sync.Channel<Envelope<K, M>>> = Vec.new_linear()
+    let dials: Vec<std.sync.Atomic<u64>> = []
+    for _ in 0..workers * DIALS + 1 { dials.push(std.sync.Atomic.new(0)) }
+    let seats: Vec<std.sync.Atomic<u32>> = []
     for _ in 0..workers {
-        inboxes.push_linear(std.sync.Channel.new(std.num.max(mailbox, 1)))
+        inboxes.push_linear(std.sync.Channel.new(std.num.max(config.mailbox, 1)))
         late.push_linear(std.sync.Channel.unbounded())
     }
-    System { inboxes, late, jobs: std.sync.Channel.new(std.num.max(outbox, 1)) }
+    if config.per_actor > 0 { for _ in 0..workers * SEATS { seats.push(std.sync.Atomic.new(0)) } }
+    System {
+        team: Team { inboxes, late, jobs: std.sync.Channel.new(std.num.max(config.outbox, 1)) },
+        workers, dials, seats, per_actor: config.per_actor, saving, errands: std.sync.Channel.unbounded(),
+    }
 }
 
 /// Refuses whatever never reached a worker.
 priv fn system_release<K: std.Portable, M: ?Discard + std.Portable + Message, J: std.Portable>(move sys: System<K, M, J>) {
-    let System { inboxes, late, jobs } = move sys
+    let System { team, errands, .. } = move sys
+    let Team { inboxes, late, jobs } = move team
     std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move errands)
     Vec.drain_with(move inboxes) { move ch => std.sync.Channel.close_drain(move ch) { move e => envelope_refuse(move e) } }
     Vec.drain_with(move late) { move ch => std.sync.Channel.close_drain(move ch) { move e => envelope_refuse(move e) } }
 }
 
-/// Carries out jobs from [[Context.start]], one at a time, sending each result back to the actor
-/// that asked. `job` may wait and use the caller's services. Fork it, once per job to run at a time.
-/// With more than one, results can come back in any order.
+/// Nothing more comes from outside. Gives the actors until [[Config]] `finish` to become quiet, then
+/// closes the mailboxes.
+priv fn system_finish<K: std.Portable, M: ?Discard + std.Portable + Message, J: std.Portable>(sys: System<K, M, J>, config: Config) needs { std.tasks.Tasks, std.sys.Clock } {
+    if config.finish.ns > 0 {
+        let deadline = std.sys.Clock.now() + config.finish.ns.to_u64()
+        sys.dials[sys.workers * DIALS].store(deadline, .Release)
+        for to in 0..sys.workers { nudge(sys.team, to) }
+        scope {
+            let pause: i64 = 50_000
+            while !system_quiet(sys) && !std.tasks.scope_token().is_cancelled() {
+                let now = std.sys.Clock.now()
+                if now >= deadline { break }
+                std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(pause, (deadline - now).to_i64()) })
+                pause = std.num.min(pause * 2, 5_000_000)
+            }
+        }
+    }
+    for inbox in sys.team.inboxes.view_linear() { std.sync.Channel.close(inbox) }
+}
+
+/// Whether nothing is left to do: every worker is quiet, and has got all that was sent.
 ///
-/// It returns only when its task is cancelled, so end with `Task.cancel`. `Task.join` would wait
-/// forever, and so would [[run]]:
+/// A worker counts what it sends before it does, and what it got only after dealing with all that came
+/// of it. So reading every `got` first and every `sent` last, they can only be equal if in between there
+/// was nothing on its way. A worker says it is quiet before it counts, so a message that woke one we
+/// have read already makes the sums differ.
+priv fn system_quiet<K: std.Portable, M: ?Discard + std.Portable, J: std.Portable>(sys: System<K, M, J>) -> bool {
+    let got: u64 = 0
+    let quiet = true
+    for i in 0..sys.workers {
+        got += dial_read(sys.dials, i, .Got)
+        if dial_read(sys.dials, i, .Quiet) == 0 { quiet = false }
+    }
+    quiet && got == dial_sum(sys.dials, sys.workers, .Sent)
+}
+
+/// Wakes a worker that may be asleep. One with a full mailbox isn't.
+priv fn nudge<K: std.Portable, M: ?Discard + std.Portable + Message, J>(team: Team<K, M, J>, to: u64) {
+    match move team.inboxes.view_linear()[to].try_send(Envelope.Nudge) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => envelope_refuse(move item),
+        .Err(.Closed { item }) => envelope_refuse(move item),
+    }
+}
+
+/// Carries out jobs from [[Context.start]], up to `at_once` at a time, sending each result back to the
+/// actor that asked. `job` may wait and use any `shareable` service. With more than one at once, results
+/// can come back in any order.
 ///
-/// ```blood
-/// let helper = fork { rooms.work() { move job => look_up(job) } }
-/// // Or eight at once:
-/// let helpers = fork { std.tasks.for_n_bounded(8, 8) { _ => rooms.work() { move job => look_up(job) } } }
-/// ```
-pub fn System.work<K: std.Portable, M: ?Discard + std.Portable + Message, J: std.Portable>(sys: System<K, M, J>, job: |move J| -> M) needs { std.tasks.Tasks } {
+/// It returns when [[run_with]] stops it. A job that is under way by then is finished first.
+pub fn Team.work<K: std.Portable, M: ?Discard + std.Portable + Message, J: std.Portable>(team: Team<K, M, J>, at_once: u64, job: |move J| -> M) needs { std.tasks.Tasks } {
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..std.num.max(at_once, 1) { all.push_linear(fork { team_help(team, job) }) }
+        Vec.drain_with(move all) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+priv fn team_help<K: std.Portable, M: ?Discard + std.Portable + Message, J: std.Portable>(team: Team<K, M, J>, job: |move J| -> M) needs { std.tasks.Tasks } {
     scope {
         // Cancelling only wakes a task that is waiting, so look before each job too.
         while !std.tasks.scope_token().is_cancelled() {
-            let got = try sys.jobs.recv()
+            let got = try team.jobs.recv()
             let .Ok(next) = move got else { break }
             let Assigned { worker, pending, job: given } = move next
             // Waiting here is safe: a worker never waits for whoever runs its jobs.
-            match move sys.inboxes.view_linear()[worker].send(Envelope.Done { pending, msg: job(move given) }) {
+            match move team.inboxes.view_linear()[worker].send(Envelope.Done { pending, msg: job(move given) }) {
                 .Ok(_) => (),
                 // Cancelled while the mailbox was full. This job is done and its actor should hear so.
                 .Err(.Full { item }) | .Err(.Closed { item }) => {
-                    send_late(sys.late.view_linear()[worker], move item)
+                    send_late(team, worker, move item)
                     break
                 }
             }
@@ -106,21 +329,110 @@ pub fn System.work<K: std.Portable, M: ?Discard + std.Portable + Message, J: std
     }
 }
 
-priv fn send_late<K: std.Portable, M: ?Discard + std.Portable + Message>(late: std.sync.Channel<Envelope<K, M>>, move e: Envelope<K, M>) {
-    match move late.try_send(move e) {
-        .Ok(_) => (),
+priv fn send_late<K: std.Portable, M: ?Discard + std.Portable + Message, J>(team: Team<K, M, J>, to: u64, move e: Envelope<K, M>) {
+    match move team.late.view_linear()[to].try_send(move e) {
+        .Ok(_) => nudge(team, to),
         .Err(.Full { item }) => envelope_refuse(move item),
         .Err(.Closed { item }) => envelope_refuse(move item),
     }
 }
 
+/// Runs errands to the [[Store]], `at_once` at a time, until there can be no more.
+priv fn keep_all<K: std.Portable + std.Show, M: ?Discard + std.Portable + Message, J: std.Portable>(sys: System<K, M, J>, at_once: u64) needs { std.tasks.Tasks, Store } {
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..at_once { all.push_linear(fork { keep(sys) }) }
+        Vec.drain_with(move all) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+priv fn keep<K: std.Portable + std.Show, M: ?Discard + std.Portable + Message, J: std.Portable>(sys: System<K, M, J>) needs { Store } {
+    loop {
+        let next = try sys.errands.recv()
+        let .Ok(Errand { worker, chore }) = move next else { return }
+        let done: Envelope<K, M> = match move chore {
+            .Load { key } => {
+                let got = try Store.load("$key")
+                match move got { .Ok(text) => Envelope.Loaded { key, ok: true, text }, .Err(_) => Envelope.Loaded { key, ok: false, text: .None } }
+            }
+            .Save { key, text } => {
+                let ok = (try Store.save("$key", text)).is_ok()
+                Envelope.Changed { key, ok }
+            }
+            .Erase { key } => {
+                let ok = (try Store.erase("$key")).is_ok()
+                Envelope.Changed { key, ok }
+            }
+        }
+        send_late(sys.team, worker, move done)
+    }
+}
+
+/// How the system is doing, for a health page or a log. Cheap enough to call often.
+pub fn System.stats<K: std.Portable, M: ?Discard + std.Portable, J: std.Portable>(sys: System<K, M, J>) -> Stats {
+    let s = Stats {
+        actors: dial_sum(sys.dials, sys.workers, .Actors),
+        handled: dial_sum(sys.dials, sys.workers, .Handled),
+        waiting: 0,
+        fullest: 0,
+        jobs_waiting: sys.team.jobs.len(),
+        full: dial_sum(sys.dials, sys.workers, .Full),
+        dropped: dial_sum(sys.dials, sys.workers, .Dropped),
+        overloaded: dial_sum(sys.dials, sys.workers, .Overloaded),
+        failed_saves: dial_sum(sys.dials, sys.workers, .FailedSaves),
+    }
+    for inbox in sys.team.inboxes.view_linear() {
+        let n = inbox.len()
+        s.waiting += n
+        s.fullest = std.num.max(s.fullest, n)
+    }
+    s
+}
+
+/// Takes a seat for one more message to the actor with this hash. Returns `false` if it has its share.
+priv fn sit<K, M: ?Discard, J>(sys: System<K, M, J>, to: u64, hash: u64) -> bool {
+    if sys.per_actor == 0 { return true }
+    let seat = to * SEATS + hash % SEATS
+    if sys.seats[seat].fetch_add(1, .Relaxed).to_u64() < sys.per_actor { return true }
+    let _ = sys.seats[seat].fetch_sub(1, .Relaxed)
+    false
+}
+
+/// Gives the seat back.
+priv fn stand<K, M: ?Discard, J>(sys: System<K, M, J>, to: u64, hash: u64) {
+    if sys.per_actor > 0 { let _ = sys.seats[to * SEATS + hash % SEATS].fetch_sub(1, .Relaxed) }
+}
+
+/// Puts `e`, for the actor with this hash, in its worker's mailbox. Hands it back if there is no room.
+priv fn enter<K: std.Portable, M: ?Discard + std.Portable + Message, J>(sys: System<K, M, J>, to: u64, hash: u64, move e: Envelope<K, M>) -> Option<Turned<K, M>> {
+    if !sit(sys, to, hash) {
+        let _ = sys.dials[dial_place(to, .Full)].fetch_add(1, .Relaxed)
+        return .Some(Turned { why: .Full, item: e })
+    }
+    match move sys.team.inboxes.view_linear()[to].try_send(move e) {
+        .Ok(_) => .None,
+        .Err(.Full { item }) => {
+            stand(sys, to, hash)
+            let _ = sys.dials[dial_place(to, .Full)].fetch_add(1, .Relaxed)
+            .Some(Turned { why: .Full, item })
+        }
+        .Err(.Closed { item }) => {
+            stand(sys, to, hash)
+            .Some(Turned { why: .Unavailable, item })
+        }
+    }
+}
+
+priv linear struct Turned<K, M> { why: Error, item: Envelope<K, M> }
+
 /// Sends `msg` to the actor at `key` without waiting.
 pub fn System.tell<K: std.Hash + std.Portable, M: ?Discard + std.Portable + Message, J>(sys: System<K, M, J>, move key: K, move msg: M) fails { Error } {
-    let to = route(key, sys.inboxes.len())
-    match move sys.inboxes.view_linear()[to].try_send(Envelope.Tell { key, msg }) {
-        .Ok(_) => (),
-        .Err(.Full { item }) => { envelope_refuse(move item); fail .Full },
-        .Err(.Closed { item }) => { envelope_refuse(move item); fail .Unavailable },
+    let hash = std.Hash.hash(key)
+    let turned = enter(sys, route_hash(hash, sys.workers), hash, Envelope.Tell { key, msg })
+    if move turned is .Some(t) {
+        let Turned { why, item } = move t
+        envelope_refuse(move item)
+        fail why
     }
 }
 
@@ -128,20 +440,22 @@ pub fn System.tell<K: std.Hash + std.Portable, M: ?Discard + std.Portable + Mess
 /// It always tries once, even if the time is already up.
 pub fn System.tell_within<K: std.Hash + std.Portable, M: ?Discard + std.Portable + Message, J>(sys: System<K, M, J>, move key: K, timeout: std.time.Duration, move msg: M) needs { std.sys.Clock } fails { Error } {
     let deadline = std.sys.Clock.now() + std.num.max(timeout.ns, 0).to_u64()
-    let to = route(key, sys.inboxes.len())
-    if post(sys.inboxes.view_linear()[to], Envelope.Tell { key, msg }, deadline) is .Some(e) { fail e }
+    let hash = std.Hash.hash(key)
+    if post(sys, hash, Envelope.Tell { key, msg }, deadline) is .Some(e) { fail e }
 }
 
 /// Asks the actor at `key` a question. `timeout` covers everything: finding room in the mailbox,
 /// waiting in line and being answered. `make` builds the message around the [[Reply]]; it isn't
 /// interrupted, so keep it quick.
 ///
+/// The caller's thread waits. To wait for many answers with one thread, use [[Questions]].
+///
 /// Handlers can't call this: it needs a clock, and [[Actor.handle]] has none.
 pub fn System.ask<K: std.Hash + std.Portable, M: ?Discard + std.Portable + Message, J, R: std.Portable>(
     sys: System<K, M, J>, move key: K, timeout: std.time.Duration, make: |move Reply<R>| -> M,
 ) -> R needs { std.sys.Clock } fails { Error } {
     let deadline = std.sys.Clock.now() + std.num.max(timeout.ns, 0).to_u64()
-    let to = route(key, sys.inboxes.len())
+    let hash = std.Hash.hash(key)
     let answers = std.sync.Channel.new<R>(1)
     let fate = std.sync.Shared.new_atomic<u8>(QUEUED)
     let question = Envelope.Ask { key, msg: make(Reply { to: Caller.Waiting { sink: answers.sink() } }), fate: fate.share() }
@@ -149,7 +463,7 @@ pub fn System.ask<K: std.Hash + std.Portable, M: ?Discard + std.Portable + Messa
     let refused = if std.sys.Clock.now() > deadline {
         envelope_refuse(move question)
         Option.Some(Error.Expired)
-    } else { post(sys.inboxes.view_linear()[to], move question, deadline) }
+    } else { post(sys, hash, move question, deadline) }
     let answer: Result<R, Error> = match refused {
         .Some(e) => .Err(e),
         .None => await_answer(answers, fate, deadline),
@@ -197,104 +511,209 @@ priv fn last_look<R: std.Portable>(hung_up: || -> bool, shut: || -> (), take: ||
     }
 }
 
-/// Puts `e` in `inbox`, retrying until `deadline`. Refuses it and says why on failure.
-priv fn post<K: std.Portable, M: ?Discard + std.Portable + Message>(inbox: std.sync.Channel<Envelope<K, M>>, move e: Envelope<K, M>, deadline: u64) -> Option<Error> needs { std.sys.Clock } {
+/// Puts `e` in its mailbox, retrying until `deadline`. Refuses it and says why on failure.
+priv fn post<K: std.Portable, M: ?Discard + std.Portable + Message, J>(sys: System<K, M, J>, hash: u64, move e: Envelope<K, M>, deadline: u64) -> Option<Error> needs { std.sys.Clock } {
+    let to = route_hash(hash, sys.workers)
     let item = move e
     let pause: i64 = 20_000
     loop {
-        match move inbox.try_send(move item) {
-            .Ok(_) => return .None,
-            .Err(.Closed { item: back }) => {
-                envelope_refuse(move back)
-                return .Some(.Unavailable)
-            }
-            .Err(.Full { item: back }) => {
-                let now = std.sys.Clock.now()
-                if now >= deadline {
-                    envelope_refuse(move back)
-                    return .Some(.Full)
-                }
-                item = move back
-                std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(pause, (deadline - now).to_i64()) })
-                pause = std.num.min(pause * 2, 1_000_000)
-                if std.sys.Clock.now() > deadline {
-                    envelope_refuse(move item)
-                    return .Some(.Full)
-                }
-            }
+        let turned = enter(sys, to, hash, move item)
+        let .Some(t) = move turned else { return .None }
+        let Turned { why, item: back } = move t
+        let now = std.sys.Clock.now()
+        if why != .Full || now >= deadline {
+            envelope_refuse(move back)
+            return .Some(why)
+        }
+        item = move back
+        std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(pause, (deadline - now).to_i64()) })
+        pause = std.num.min(pause * 2, 1_000_000)
+        if std.sys.Clock.now() > deadline {
+            envelope_refuse(move item)
+            return .Some(.Full)
         }
     }
 }
 
 /// Which worker owns `key`. The top bits are mixed in so that every worker gets a share.
-priv fn route<K: std.Hash>(key: K, workers: u64) -> u64 {
-    let h = std.Hash.hash(key)
-    (h ^ (h >> 32)) % workers
-}
+priv fn route<K: std.Hash>(key: K, workers: u64) -> u64 { route_hash(std.Hash.hash(key), workers) }
+
+priv fn route_hash(hash: u64, workers: u64) -> u64 { (hash ^ (hash >> 32)) % workers }
 
 priv fn envelope_refuse<K, M: ?Discard + Message>(move e: Envelope<K, M>) {
     match move e {
-        .Tell { key: _, msg } => Message.refuse(move msg),
+        .Tell { key: _, msg } | .Relay { key: _, msg } => Message.refuse(move msg),
         .Done { pending: _, msg } => Message.refuse(move msg),
         .Ask { key: _, msg, fate } => {
             Message.refuse(move msg)
             std.sync.Shared.release_atomic(move fate)
         }
+        .Loaded { .. } | .Changed { .. } | .Nudge => (),
     }
 }
 
-/// A worker: the only owner of every actor whose key routes to `me`. It never waits to send, so
-/// two workers with full mailboxes can't block each other.
+/// A worker: the only owner of every actor whose key routes to `me`. `stuck` are the messages waiting for
+/// room in each other worker's mailbox, and `lobby` those for actors that are being loaded.
+priv linear struct Worker<K, A, M, J> {
+    me: u64,
+    shard: Shard<K, A, M, J>,
+    stuck: Vec<Queue<Envelope<K, M>>>,
+    loading: Map<K, u64>,
+    lobby: Vec<Option<Queue<Envelope<K, M>>>>,
+    free: Vec<u64>,
+    /// Messages in the lobby.
+    seated: u64,
+    sent: u64,
+    got: u64,
+}
+
+/// It never waits to send, so two workers with full mailboxes can't block each other.
 priv fn own<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable, M: ?Discard + std.Storable + std.Portable + Message, J: std.Portable>(
-    me: u64, config: Config, inboxes: [std.sync.Channel<Envelope<K, M>>], late: [std.sync.Channel<Envelope<K, M>>], jobs: std.sync.Channel<Assigned<J>>,
+    me: u64, config: Config, sys: System<K, M, J>,
 ) needs { std.sys.Clock } {
-    let shard: Shard<K, A, M, J> = shard_new(config, me)
-    let stuck: Vec<Queue<Envelope<K, M>>> = Vec.new_linear()
-    for _ in 0..inboxes.len() { stuck.push_linear(queue_new()) }
+    let w: Worker<K, A, M, J> = worker_new(me, config, sys)
+    let inbox = sys.team.inboxes.view_linear()[me]
+    let late = sys.team.late.view_linear()[me]
+    let lobby_size = std.num.max(config.mailbox, 1)
+    let closed = false
     loop {
         // Any handler may be slow, so each message gets the time it starts at.
-        for _ in 0..BATCH { if !shard_fire(mut shard, std.sys.Clock.now()) { break } }
+        for _ in 0..BATCH { if !shard_fire(mut w.shard, std.sys.Clock.now()) { break } }
         loop {
-            let done = late[me].try_recv()
+            let done = late.try_recv()
             let .Ok(e) = move done else { break }
-            accept(mut shard, move e)
+            accept(mut w, sys, move e)
         }
-        flush(mut shard, me, inboxes, jobs, mut stuck)
+        flush(mut w, sys)
         // After `flush`, which can make actors that need forgetting too.
-        let next_idle = shard_evict(mut shard, std.sys.Clock.now())
-        let nap = nap_ns(shard_next_alarm(mut shard), next_idle, std.sys.Clock.now())
-        if shard.ctx.held > 0 || queue_len(shard.ctx.jobs) > 0 { nap = std.num.min(nap, RETRY_NS) }
-        if queue_len(shard.ctx.out) > 0 { nap = 0 }
-        let first = inboxes[me].recv_timeout(nap)
+        let next_idle = shard_evict(mut w.shard, std.sys.Clock.now())
+        let next_again = shard_again(mut w.shard, std.sys.Clock.now())
+        run_errands(mut w, sys)
+        report(w, sys.dials)
+        let alarm = shard_next_alarm(mut w.shard)
+        let nap = nap_ns(alarm, next_idle, next_again, std.sys.Clock.now())
+        let unsent = w.shard.ctx.held + queue_len(w.shard.ctx.jobs) + queue_len(w.shard.ctx.out)
+        if w.shard.ctx.held > 0 || queue_len(w.shard.ctx.jobs) > 0 { nap = std.num.min(nap, RETRY_NS) }
+        if queue_len(w.shard.ctx.out) > 0 { nap = 0 }
+        // With that many waiting for the store, let the rest wait in the mailbox. And before stopping, see
+        // to those who are still waiting.
+        if w.seated >= lobby_size || (closed && w.seated > 0) {
+            let back = late.recv_timeout(nap)
+            match move back {
+                .Ok(e) => accept(mut w, sys, move e),
+                .Err(.Timeout) => (),
+                // Cancelled.
+                .Err(.Closed) => break,
+            }
+            continue
+        }
+        // Nothing comes from outside any more once this is set, so an empty mailbox stays empty but for
+        // what is counted.
+        let finishing = sys.dials[sys.workers * DIALS].load(.Acquire)
+        if finishing > 0 && unsent == 0 && inbox.len() == 0 {
+            let quiet = next_again.is_none() && (alarm ?? std.u64.MAX) > finishing
+            dial_set(sys.dials, me, .Quiet, if quiet { 1 } else { 0 })
+            dial_set(sys.dials, me, .Got, w.got)
+        }
+        let first = inbox.recv_timeout(nap)
         match move first {
-            .Ok(e) => accept(mut shard, move e),
+            .Ok(e) => accept(mut w, sys, move e),
             .Err(.Timeout) => continue,
-            .Err(.Closed) => break,
+            .Err(.Closed) => {
+                if w.seated == 0 { break }
+                closed = true
+            }
         }
         for _ in 1..BATCH {
-            flush(mut shard, me, inboxes, jobs, mut stuck)
-            let more = inboxes[me].try_recv()
+            flush(mut w, sys)
+            if w.seated >= lobby_size { break }
+            let more = inbox.try_recv()
             let .Ok(e) = move more else { break }
-            accept(mut shard, move e)
+            accept(mut w, sys, move e)
         }
     }
-    Vec.drain_with(move stuck) { move q =>
-        let (older, newer) = queue_into_parts(move q)
-        Vec.drain_with(move older) { move e => envelope_refuse(move e) }
-        Vec.drain_with(move newer) { move e => envelope_refuse(move e) }
-    }
-    let _ = shard_close(move shard)
+    // If we were cancelled, somebody may still be trying to get in.
+    std.sync.Channel.close(inbox)
+    if sys.saving { put_away(mut w.shard, me, sys, std.num.max(config.finish.ns, 0).to_u64()) }
+    report(w, sys.dials)
+    let _ = worker_close(move w)
 }
 
-priv fn nap_ns(alarm: Option<u64>, idle: Option<u64>, now: u64) -> u64 {
-    let at = std.num.min(alarm ?? std.u64.MAX, idle ?? std.u64.MAX)
+priv fn worker_new<K, A: ?Discard, M: ?Discard + std.Storable, J>(me: u64, config: Config, sys: System<K, M, J>) -> Worker<K, A, M, J> {
+    let w: Worker<K, A, M, J> = Worker { me, shard: shard_new(config, me), stuck: Vec.new_linear(), loading: Map.new(), lobby: Vec.new_linear(), free: [], seated: 0, sent: 0, got: 0 }
+    w.shard.ctx.saving = sys.saving
+    for _ in 0..sys.workers { w.stuck.push_linear(queue_new()) }
+    w
+}
+
+/// Drops every actor and refuses everything still waiting. Returns how many actors there were.
+priv fn worker_close<K, A: ?Discard + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(move w: Worker<K, A, M, J>) -> u64 {
+    let Worker { shard, stuck, lobby, .. } = move w
+    Vec.drain_with(move lobby) { move q => match move q { .Some(waiting) => queue_refuse(move waiting), .None => () } }
+    Vec.drain_with(move stuck) { move q => queue_refuse(move q) }
+    shard_close(move shard)
+}
+
+priv fn queue_refuse<K, M: ?Discard + Message>(move q: Queue<Envelope<K, M>>) {
+    let (older, newer) = queue_into_parts(move q)
+    Vec.drain_with(move older) { move e => envelope_refuse(move e) }
+    Vec.drain_with(move newer) { move e => envelope_refuse(move e) }
+}
+
+/// Saves every actor that changed, once the system has stopped. Tries each at least once, and those that
+/// fail until `finish` is over.
+priv fn put_away<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable, M: ?Discard + std.Storable + std.Portable + Message, J: std.Portable>(mut shard: Shard<K, A, M, J>, me: u64, sys: System<K, M, J>, finish: u64) needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + finish
+    // No handler runs any more, so nobody waits to hear that something is safe.
+    shard.closing = true
+    shard_save_all(mut shard)
+    loop {
+        let again = shard_again(mut shard, std.sys.Clock.now())
+        send_errands(mut shard, me, sys)
+        if shard.changes.len() == 0 { return }
+        let back = sys.team.late.view_linear()[me].recv_timeout(nap_ns(again, .None, .None, std.sys.Clock.now()))
+        match move back {
+            .Ok(e) => match move e {
+                .Changed { key, ok } => {
+                    // An older save may have been under way, with the last one still to come.
+                    let last = match shard.changes.get_view(key) { .Some(c) => c.next.is_none(), .None => true }
+                    shard_changed(mut shard, std.sys.Clock.now(), key, ok)
+                    if !ok && last && std.sys.Clock.now() >= deadline { let _ = shard.changes.remove(key) }
+                }
+                .Tell { key: _, msg } | .Relay { key: _, msg } => Message.refuse(move msg),
+                .Done { pending: _, msg } => Message.refuse(move msg),
+                .Ask { key: _, msg, fate } => {
+                    Message.refuse(move msg)
+                    std.sync.Shared.release_atomic(move fate)
+                }
+                .Loaded { .. } | .Nudge => (),
+            },
+            .Err(.Timeout) => (),
+            // Cancelled: whoever started us wants to be gone.
+            .Err(.Closed) => return,
+        }
+    }
+}
+
+/// How long until the first of these.
+priv fn nap_ns(a: Option<u64>, b: Option<u64>, c: Option<u64>, now: u64) -> u64 {
+    let at = std.num.min(std.num.min(a ?? std.u64.MAX, b ?? std.u64.MAX), c ?? std.u64.MAX)
     if at <= now { 0 } else { std.num.min(at - now, NAP_NS) }
+}
+
+priv fn report<K, A: ?Discard, M: ?Discard + std.Storable, J>(w: Worker<K, A, M, J>, dials: Vec<std.sync.Atomic<u64>>) {
+    dial_set(dials, w.me, .Actors, w.shard.index.len())
+    dial_set(dials, w.me, .Handled, w.shard.handled)
+    dial_set(dials, w.me, .Dropped, w.shard.dropped)
+    dial_set(dials, w.me, .Overloaded, w.shard.ctx.overloaded)
+    dial_set(dials, w.me, .FailedSaves, w.shard.failed)
 }
 
 /// Delivers `msg`, making its actor first if needed. That can be slow, so the handler gets the time
 /// after it. Refuses `msg` if there is no actor and none was made.
 priv fn deliver<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable, M: ?Discard + std.Storable + Message, J>(mut shard: Shard<K, A, M, J>, move key: K, move msg: M) needs { std.sys.Clock } {
     if !shard_ready(mut shard, std.sys.Clock.now(), key, msg) {
+        shard.dropped += 1
         Message.refuse(move msg)
         return
     }
@@ -302,58 +721,178 @@ priv fn deliver<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Has
     shard_handle(mut shard, std.sys.Clock.now(), at, move msg)
 }
 
-priv fn accept<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable, M: ?Discard + std.Storable + Message, J>(mut shard: Shard<K, A, M, J>, move e: Envelope<K, M>) needs { std.sys.Clock } {
+/// Deals with one envelope.
+priv fn accept<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable, M: ?Discard + std.Storable + std.Portable + Message, J: std.Portable>(mut w: Worker<K, A, M, J>, sys: System<K, M, J>, move e: Envelope<K, M>) needs { std.sys.Clock } {
     match move e {
-        .Tell { key, msg } => deliver(mut shard, move key, move msg),
-        .Done { pending, msg } => { let _ = shard_finish(mut shard, std.sys.Clock.now(), pending, move msg) },
+        .Tell { key, msg } => seat(mut w, sys, key.clone(), Envelope.Tell { key, msg }),
+        .Ask { key, msg, fate } => seat(mut w, sys, key.clone(), Envelope.Ask { key, msg, fate }),
+        .Relay { key, msg } => {
+            w.got += 1
+            seat(mut w, sys, key.clone(), Envelope.Relay { key, msg })
+        }
+        .Done { pending, msg } => {
+            w.got += 1
+            let _ = shard_finish(mut w.shard, std.sys.Clock.now(), pending, move msg)
+        }
+        .Changed { key, ok } => {
+            w.got += 1
+            shard_changed(mut w.shard, std.sys.Clock.now(), key, ok)
+        }
+        .Loaded { key, ok, text } => {
+            w.got += 1
+            let fine = ok && (match text { .Some(t) => shard_load(mut w.shard, std.sys.Clock.now(), key, t), .None => true })
+            let at = w.loading.remove(key) ?? return
+            w.free.push(at)
+            let waiting = std.mem.replace(mut w.lobby[at], .None)
+            let .Some(q) = move waiting else { return }
+            loop {
+                let next = queue_pop(mut q)
+                let .Some(one) = move next else { break }
+                w.seated -= 1
+                hand_over(mut w, sys, move one, fine)
+            }
+            queue_refuse(move q)
+        }
+        .Nudge => (),
+    }
+}
+
+/// Hands over a message, or lets it wait in the lobby if its actor has to be loaded first.
+priv fn seat<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable, M: ?Discard + std.Storable + std.Portable + Message, J: std.Portable>(mut w: Worker<K, A, M, J>, sys: System<K, M, J>, move key: K, move e: Envelope<K, M>) needs { std.sys.Clock } {
+    if w.loading.get_cloned(key) is .Some(at) {
+        w.seated += 1
+        let line = std.mem.replace(mut w.lobby[at], .None)
+        match move line {
+            .Some(q) => {
+                queue_push(mut q, move e)
+                lobby_put(mut w.lobby, at, move q)
+            }
+            .None => envelope_refuse(move e),
+        }
+        return
+    }
+    if !shard_must_load(w.shard, key) { return hand_over(mut w, sys, move e, true) }
+    let at = w.free.pop() ?? w.lobby.len()
+    let q: Queue<Envelope<K, M>> = queue_new()
+    queue_push(mut q, move e)
+    lobby_put(mut w.lobby, at, move q)
+    w.seated += 1
+    w.loading.insert(key.clone(), at)
+    queue_push(mut w.shard.chores, Chore.Load { key })
+}
+
+/// Fills the empty place `at`, which may be one past the end.
+priv fn lobby_put<K: std.Storable, M: ?Discard + std.Storable + Message>(mut lobby: Vec<Option<Queue<Envelope<K, M>>>>, at: u64, move q: Queue<Envelope<K, M>>) {
+    if at == lobby.len() {
+        lobby.push_linear(.Some(move q))
+        return
+    }
+    let was = std.mem.replace(mut lobby[at], .Some(move q))
+    match move was { .Some(old) => queue_refuse(move old), .None => () }
+}
+
+/// Delivers a message from the mailbox, or refuses it if `wanted` is false.
+priv fn hand_over<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable, M: ?Discard + std.Storable + std.Portable + Message, J: std.Portable>(mut w: Worker<K, A, M, J>, sys: System<K, M, J>, move e: Envelope<K, M>, wanted: bool) needs { std.sys.Clock } {
+    match move e {
+        .Tell { key, msg } | .Relay { key, msg } => {
+            stand(sys, w.me, std.Hash.hash(key))
+            if wanted {
+                deliver(mut w.shard, move key, move msg)
+            } else {
+                w.shard.dropped += 1
+                Message.refuse(move msg)
+            }
+        }
         .Ask { key, msg, fate } => {
+            stand(sys, w.me, std.Hash.hash(key))
             let (_, ours) = fate.with { f => f.compare_exchange(QUEUED, TAKEN, .AcqRel, .Acquire) }
-            if ours && shard_ready(mut shard, std.sys.Clock.now(), key, msg) {
-                deliver(mut shard, move key, move msg)
+            if ours && wanted && shard_ready(mut w.shard, std.sys.Clock.now(), key, msg) {
+                deliver(mut w.shard, move key, move msg)
             } else {
                 // Say so before the caller sees its reply dropped.
-                if ours { fate.with { f => f.store(DECLINED, .Release) } }
+                if ours {
+                    w.shard.dropped += 1
+                    fate.with { f => f.store(DECLINED, .Release) }
+                }
                 Message.refuse(move msg)
             }
             std.sync.Shared.release_atomic(move fate)
         }
+        .Done { pending: _, msg } => Message.refuse(move msg),
+        .Loaded { .. } | .Changed { .. } | .Nudge => (),
     }
 }
 
+/// Counts `n` things as sent. Do it before anybody can receive them.
+priv fn count_sent<K, A: ?Discard, M: ?Discard + std.Storable, J>(mut w: Worker<K, A, M, J>, dials: Vec<std.sync.Atomic<u64>>, n: u64) {
+    w.sent += n
+    dial_set(dials, w.me, .Sent, w.sent)
+}
+
+/// Takes back the last one, which nobody received.
+priv fn count_unsent<K, A: ?Discard, M: ?Discard + std.Storable, J>(mut w: Worker<K, A, M, J>, dials: Vec<std.sync.Atomic<u64>>) {
+    w.sent -= 1
+    dial_set(dials, w.me, .Sent, w.sent)
+}
+
 /// Sends on what handlers asked for. What doesn't fit stays queued, in order.
-priv fn flush<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable, M: ?Discard + std.Storable + std.Portable + Message, J: std.Portable>(
-    mut shard: Shard<K, A, M, J>, me: u64, inboxes: [std.sync.Channel<Envelope<K, M>>], jobs: std.sync.Channel<Assigned<J>>, mut stuck: Vec<Queue<Envelope<K, M>>>,
-) needs { std.sys.Clock } {
-    if shard.ctx.held > 0 {
-        for to in 0..stuck.len() { unstick(mut shard.ctx.held, inboxes[to], mut stuck[to]) }
+priv fn flush<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable, M: ?Discard + std.Storable + std.Portable + Message, J: std.Portable>(mut w: Worker<K, A, M, J>, sys: System<K, M, J>) needs { std.sys.Clock } {
+    let inboxes = sys.team.inboxes.view_linear()
+    if w.shard.ctx.held > 0 {
+        for to in 0..w.stuck.len() { unstick(mut w.shard.ctx.held, inboxes[to], mut w.stuck[to]) }
     }
     for _ in 0..BATCH {
-        let next = queue_pop(mut shard.ctx.out)
+        let next = queue_pop(mut w.shard.ctx.out)
         let .Some(o) = move next else { break }
         let Outgoing { from: _, key, msg } = move o
-        let to = route(key, stuck.len())
-        if to == me {
-            deliver(mut shard, move key, move msg)
+        let hash = std.Hash.hash(key)
+        let to = route_hash(hash, w.stuck.len())
+        // It takes a seat, but is never turned away.
+        if sys.per_actor > 0 { let _ = sys.seats[to * SEATS + hash % SEATS].fetch_add(1, .Relaxed) }
+        count_sent(mut w, sys.dials, 1)
+        if to == w.me {
+            accept(mut w, sys, Envelope.Relay { key, msg })
             continue
         }
-        queue_push(mut stuck[to], Envelope.Tell { key, msg })
-        shard.ctx.held += 1
-        unstick(mut shard.ctx.held, inboxes[to], mut stuck[to])
+        queue_push(mut w.stuck[to], Envelope.Relay { key, msg })
+        w.shard.ctx.held += 1
+        unstick(mut w.shard.ctx.held, inboxes[to], mut w.stuck[to])
     }
     loop {
-        let next = queue_pop(mut shard.ctx.jobs)
+        let next = queue_pop(mut w.shard.ctx.jobs)
         let .Some(started) = move next else { break }
         // A cancelled job, or one whose actor stopped, needn't run.
-        if !shard_wants(shard, started.pending) { continue }
+        if !shard_wants(w.shard, started.pending) { continue }
         let Started { pending, job } = move started
-        match move jobs.try_send(Assigned { worker: me, pending, job }) {
+        count_sent(mut w, sys.dials, 1)
+        match move sys.team.jobs.try_send(Assigned { worker: w.me, pending, job }) {
             .Ok(_) => (),
             .Err(.Full { item }) => {
-                queue_unpop(mut shard.ctx.jobs, Started { pending, job: move item.job })
+                count_unsent(mut w, sys.dials)
+                queue_unpop(mut w.shard.ctx.jobs, Started { pending, job: move item.job })
                 break
             }
-            .Err(.Closed { item: _ }) => break,
+            .Err(.Closed { item: _ }) => {
+                count_unsent(mut w, sys.dials)
+                break
+            }
         }
+    }
+}
+
+priv fn run_errands<K: std.Portable, A: ?Discard, M: ?Discard + std.Storable + std.Portable, J: std.Portable>(mut w: Worker<K, A, M, J>, sys: System<K, M, J>) {
+    let n = queue_len(w.shard.chores)
+    if n == 0 { return }
+    count_sent(mut w, sys.dials, n)
+    send_errands(mut w.shard, w.me, sys)
+}
+
+priv fn send_errands<K: std.Portable, A: ?Discard, M: ?Discard + std.Storable + std.Portable, J: std.Portable>(mut shard: Shard<K, A, M, J>, me: u64, sys: System<K, M, J>) {
+    loop {
+        let next = queue_pop(mut shard.chores)
+        let .Some(chore) = move next else { return }
+        // There is always room, and it is closed only after the workers have gone.
+        let _ = sys.errands.try_send(Errand { worker: me, chore })
     }
 }
 
@@ -375,12 +914,10 @@ priv fn unstick<K: std.Portable, M: ?Discard + std.Portable + Message>(mut held:
     }
 }
 
-priv fn crew<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable, M: ?Discard + std.Storable + std.Portable + Message, J: std.Portable>(
-    config: Config, inboxes: [std.sync.Channel<Envelope<K, M>>], late: [std.sync.Channel<Envelope<K, M>>], jobs: std.sync.Channel<Assigned<J>>,
-) needs { std.tasks.Tasks, std.sys.Clock } {
+priv fn crew<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable, M: ?Discard + std.Storable + std.Portable + Message, J: std.Portable>(config: Config, sys: System<K, M, J>) needs { std.tasks.Tasks, std.sys.Clock } {
     scope {
         let owners: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        for i in 0..inboxes.len() { owners.push_linear(fork { own<A, K, M, J>(i, config, inboxes, late, jobs) }) }
+        for i in 0..sys.workers { owners.push_linear(fork { own<A, K, M, J>(i, config, sys) }) }
         Vec.drain_with(move owners) { move t => std.tasks.Task.join_ok(move t) }
     }
 }

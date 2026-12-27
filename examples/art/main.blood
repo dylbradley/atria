@@ -31,8 +31,8 @@ fn trunk(i: u64) -> (Point, Point) {
 
 /// Every vessel, in the same order each time, however the workers raced.
 fn grow_all() -> Result<Vec<Vessel>, atria.Error> needs { std.tasks.Tasks, std.sys.Clock } {
-    let config = atria.Config { outbox: 100_000, mailbox: 100_000 }
-    let grown = atria.run<Tissue, u64, HeartMsg, atria.NoWork, Result<Vec<Vessel>, atria.Error>>(config) { heart =>
+    let config = atria.Config { outbox: 100_000, mailbox: 100_000, per_actor: 0 }
+    let grown = atria.run<Tissue, u64, HeartMsg, Result<Vec<Vessel>, atria.Error>>(config) { heart =>
         try {
             for i in 0..TRUNKS {
                 let (from, bend) = trunk(i)

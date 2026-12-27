@@ -37,7 +37,7 @@ impl atria.Actor<str, FridgeMsg, atria.NoWork> for Fridge {
 
 pub fn main() needs { std.sys.Stdio } {
     let served = provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
-        atria.run<Fridge, str, FridgeMsg, atria.NoWork, Result<bool, atria.Error>>(.{}) { bank =>
+        atria.run<Fridge, str, FridgeMsg, Result<bool, atria.Error>>(.{}) { bank =>
             try {
                 bank.tell("O-", .Donate { pints: 3 })?
                 bank.ask("O-", std.time.millis(100)) { move reply => FridgeMsg.Take { pints: 2, reply } }?

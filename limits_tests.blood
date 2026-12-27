@@ -1,0 +1,72 @@
+namespace atria
+
+fn try_join(rooms: System<u64, RoomMsg, u64>, room: u64) -> bool { (try rooms.tell(room, .Join { user: 1 })).is_ok() }
+
+test "a popular actor leaves room for its neighbours" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run_with<Room, u64, RoomMsg, u64, (u64, u64, u64, bool, Stats)>(Config { workers: 1, mailbox: 100, per_actor: 10 }, { team => nappers(team) }) { rooms =>
+            // Nothing is handled until we wait.
+            let popular: u64 = 0
+            for _ in 0..50 { if try_join(rooms, 1) { popular += 1 } }
+            let neighbours: u64 = 0
+            for i in 2..50 { if try_join(rooms, i) { neighbours += 1 } }
+            let waiting = rooms.stats().waiting
+            wait(1)
+            (popular, neighbours, waiting, try_join(rooms, 1), rooms.stats())
+        }
+        let (popular, neighbours, waiting, again, stats) = got
+        assert (popular, neighbours, again) == (10, 48, true)
+        // Its helper may have given the worker a turn already.
+        assert waiting <= 58
+        assert (stats.actors, stats.handled, stats.full, stats.dropped) == (49, 58, 40, 0)
+    }
+}
+
+test "without a share, one actor can have the whole mailbox" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run_with<Room, u64, RoomMsg, u64, u64>(Config { workers: 1, mailbox: 100, per_actor: 0 }, { team => nappers(team) }) { rooms =>
+            let popular: u64 = 0
+            for _ in 0..200 { if try_join(rooms, 1) { popular += 1 } }
+            popular
+        }
+        assert got == 100
+    }
+}
+
+fn seats_taken<K, M: ?Discard, J>(sys: System<K, M, J>) -> u64 {
+    let n: u64 = 0
+    for i in 0..sys.seats.len() { n += sys.seats[i].load(.Acquire).to_u64() }
+    n
+}
+
+test "every message gives its seat back, however it ends" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let rig = rig_new(3, 0)
+        defer rig_release(move rig)
+        rig.kept.with { mut all => { let _ = all.insert("5", "moths") } }
+        let got = shop<(u64, u64, u64)>(rig, Config { workers: 2, mailbox: 8, per_actor: 3 }) { jars =>
+            for i in 0..60 { let _ = try jars.tell_within(i % 7, std.time.millis(2), if i % 5 == 0 { JarMsg.Pass { left: 9 } } else if i % 11 == 0 { JarMsg.Smash } else { JarMsg.Put { beans: 1 } }) }
+            for i in 0..8 { let _ = try { jars.ask(i, std.time.Duration { ns: i.to_i64() * 1_000_000 }) { move reply => JarMsg.Look { reply } }? } }
+            wait(1_000)
+            (seats_taken(jars), jars.stats().waiting, jars.stats().dropped)
+        }
+        let (taken, waiting, dropped) = got
+        assert (taken, waiting) == (0, 0)
+        assert dropped > 0
+    }
+}
+
+test "stats count what was turned down, dropped and is still to do" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run_with<Room, u64, RoomMsg, u64, Stats>(Config { workers: 1, outbox: 2 }, { team => nappers(team) }) { rooms =>
+            // One job runs, one or two are passed to the helper, two more fit, and the rest are too many.
+            for _ in 0..10 { rooms.tell(1, .Lookup { ms: 1_000 }) ?? () }
+            rooms.tell(2, .Leave { user: 1 }) ?? ()
+            wait(500)
+            rooms.stats()
+        }
+        assert (got.actors, got.handled, got.dropped, got.waiting) == (1, 10, 1, 0)
+        assert got.jobs_waiting == 2
+        assert got.overloaded >= 3 && got.overloaded <= 8
+    }
+}

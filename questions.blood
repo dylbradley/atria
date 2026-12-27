@@ -1,0 +1,214 @@
+/// One thread waiting for the answers to many questions.
+namespace atria
+
+/// Questions that are waiting for an answer of type `R`. Where [[System.ask]] keeps a thread waiting for
+/// each, this keeps one for all of them, however many there are:
+///
+/// ```blood
+/// let asked: atria.Questions<bool> = atria.Questions.new()
+/// for name in names { let _ = asked.ask(bank, name, std.time.millis(100)) { move reply => FridgeMsg.Take { pints: 1, reply } }? }
+/// while asked.next() is .Some(answer) { let (number, said) = answer; .. }
+/// asked.release()
+/// ```
+pub linear struct Questions<R> {
+    priv heard: std.sync.Channel<Heard<R>>,
+    /// Never used, but a channel closes when its last sink goes.
+    priv sink: std.sync.Sink<Heard<R>>,
+    priv open: Vec<Option<Open>>,
+    priv free: Vec<u64>,
+    priv due: std.BinaryHeap<Due>,
+    priv next_id: u64,
+}
+
+/// What came back for the question `id`: its answer, or `.None` if the reply was refused.
+@derive(Copy)
+priv struct Heard<R> { slot: u64, id: u64, said: Option<R> }
+
+priv linear struct Open { id: u64, fate: std.sync.Shared<std.sync.Atomic<u8>> }
+
+@derive(Copy, Eq)
+priv struct Due { at: u64, slot: u64, id: u64 }
+
+/// Soonest first: `std.BinaryHeap` pops the greatest.
+impl std.Ord for Due {
+    fn cmp(a: Due, b: Due) -> Ordering {
+        if a.at != b.at { b.at.cmp(a.at) } else { b.id.cmp(a.id) }
+    }
+    fn unordered(v: Due) -> bool { false }
+}
+
+/// How long to wait for an answer that is just being sent.
+priv const MOMENT_NS: u64 = 50_000
+
+/// No questions yet.
+pub fn Questions.new<R: std.Portable>() -> Questions<R> {
+    let heard: std.sync.Channel<Heard<R>> = std.sync.Channel.unbounded()
+    let sink = heard.sink()
+    Questions { heard, sink, open: Vec.new_linear(), free: [], due: std.BinaryHeap.new(), next_id: 0 }
+}
+
+/// How many questions haven't come out of [[Questions.next]] yet.
+pub fn Questions.waiting<R>(q: Questions<R>) -> u64 { q.open.len() - q.free.len() }
+
+/// Asks the actor at `key` a question and returns its number, counting from 0. It doesn't wait, not even
+/// for room: it fails with `Full` if there is none. Then hear some answers and ask again.
+///
+/// `timeout` and `make` are as for [[System.ask]].
+pub fn Questions.ask<R: std.Portable, K: std.Hash + std.Portable, M: ?Discard + std.Portable + Message, J>(
+    mut q: Questions<R>, sys: System<K, M, J>, move key: K, timeout: std.time.Duration, make: |move Reply<R>| -> M,
+) -> u64 needs { std.sys.Clock } fails { Error } {
+    let deadline = std.sys.Clock.now() + std.num.max(timeout.ns, 0).to_u64()
+    let hash = std.Hash.hash(key)
+    let id = q.next_id
+    let slot = q.free.pop() ?? q.open.len()
+    let fate = std.sync.Shared.new_atomic<u8>(QUEUED)
+    let question = Envelope.Ask { key, msg: make(Reply { to: Caller.Ticket { slot, id, fate: fate.share(), sink: q.heard.sink() } }), fate: fate.share() }
+    let why: Error = .Expired
+    // `make` may have used up the time.
+    let turned = if std.sys.Clock.now() > deadline { Option.Some(Turned { why, item: question }) } else { enter(sys, route_hash(hash, sys.workers), hash, move question) }
+    if move turned is .Some(t) {
+        let Turned { why, item } = move t
+        // So that refusing it isn't heard.
+        fate.with { f => f.store(ABANDONED, .Release) }
+        envelope_refuse(move item)
+        std.sync.Shared.release_atomic(move fate)
+        if slot < q.open.len() { q.free.push(slot) }
+        fail why
+    }
+    q.next_id += 1
+    let entry = Option.Some(Open { id, fate })
+    if slot == q.open.len() {
+        q.open.push_linear(move entry)
+    } else {
+        // A free slot is always `.None`.
+        let was = std.mem.replace(mut q.open[slot], move entry)
+        match move was { .Some(o) => open_release(move o), .None => () }
+    }
+    if q.due.len() > 2 * Questions.waiting(q) + SPARE { due_sweep(mut q) }
+    q.due.push(Due { at: deadline, slot, id })
+    id
+}
+
+/// Waits for any question to be over, and says which one and how it ended. Answers come in the order they
+/// were given. Returns `.None` when no question is left.
+pub fn Questions.next<R: std.Portable>(mut q: Questions<R>) -> Option<(u64, Result<R, Error>)> needs { std.sys.Clock } {
+    let hold: u64 = 0
+    while Questions.waiting(q) > 0 {
+        let now = std.sys.Clock.now()
+        let first = due_first(mut q)
+        let at = if first is .Some(d) { d.at } else { now }
+        let got = q.heard.recv_timeout(std.num.max(if at > now { at - now } else { 0 }, hold))
+        let cancelled = got is .Err(.Closed)
+        if move got is .Ok(h) {
+            let over = questions_hear(mut q, move h)
+            if over.is_some() { return over }
+            continue
+        }
+        if cancelled {
+            let over = questions_cancelled(mut q)
+            if over.is_some() { return over }
+            continue
+        }
+        let d = first ?? continue
+        if d.at > std.sys.Clock.now() { continue }
+        hold = MOMENT_NS
+        let over = questions_give_up(mut q, d.slot, d.id, .Expired)
+        if over.is_some() { return over }
+    }
+    .None
+}
+
+/// Takes in an answer or a refusal. `.None` if we gave up on its question a moment ago.
+priv fn questions_hear<R: std.Portable>(mut q: Questions<R>, move h: Heard<R>) -> Option<(u64, Result<R, Error>)> {
+    let Heard { slot, id, said } = move h
+    let .Some(state) = questions_close(mut q, slot, id) else { return .None }
+    .Some((id, match move said {
+        .Some(r) => .Ok(move r),
+        .None => .Err(if state == DECLINED || state == QUEUED { Error.Unavailable } else { Error.Refused }),
+    }))
+}
+
+/// The caller was cancelled, so it can't wait. Tells the truth about one of the questions that are left.
+priv fn questions_cancelled<R: std.Portable>(mut q: Questions<R>) -> Option<(u64, Result<R, Error>)> {
+    let late = q.heard.try_recv()
+    if move late is .Ok(h) { return questions_hear(mut q, move h) }
+    for slot in 0..q.open.len() {
+        let id = match q.open.view_linear()[slot] { .Some(o) => o.id, .None => continue }
+        let over = questions_give_up(mut q, slot, id, .Unavailable)
+        if over.is_some() { return over }
+    }
+    .None
+}
+
+/// Gives up on every question that is left. An answer that had already come in counts as heard.
+pub fn Questions.release<R: std.Portable>(move q: Questions<R>) {
+    let Questions { heard, sink, open, .. } = move q
+    Vec.drain_with(move open) { move o =>
+        match move o {
+            .Some(x) => {
+                let _ = fate_abandon(x.fate)
+                open_release(move x)
+            }
+            .None => (),
+        }
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move heard)
+}
+
+/// Closes the question `id`, if it is open, and says what had become of it.
+priv fn questions_close<R>(mut q: Questions<R>, slot: u64, id: u64) -> Option<u8> {
+    let open = match q.open.view_linear()[slot] { .Some(o) => o.id == id, .None => false }
+    if !open { return .None }
+    let taken = std.mem.replace(mut q.open[slot], .None)
+    let .Some(o) = move taken else { return .None }
+    let state = o.fate.with { f => f.load(.Acquire) }
+    open_release(move o)
+    q.free.push(slot)
+    .Some(state)
+}
+
+/// Stops waiting for the question `id`, which failed with `why` if it was still queued. `.None` if its
+/// answer is on its way in.
+priv fn questions_give_up<R: std.Portable>(mut q: Questions<R>, slot: u64, id: u64, why: Error) -> Option<(u64, Result<R, Error>)> {
+    let was = match q.open.view_linear()[slot] { .Some(o) => fate_abandon(o.fate), .None => return .None }
+    let .Some(state) = was else { return .None }
+    let _ = questions_close(mut q, slot, id)
+    .Some((id, .Err(if state == QUEUED { why } else { Error.Timeout })))
+}
+
+/// Marks a question abandoned if it isn't over, and returns what it was.
+priv fn fate_abandon(fate: std.sync.Shared<std.sync.Atomic<u8>>) -> Option<u8> {
+    let (_, queued) = fate.with { f => f.compare_exchange(QUEUED, ABANDONED, .AcqRel, .Acquire) }
+    if queued { return .Some(QUEUED) }
+    let (_, taken) = fate.with { f => f.compare_exchange(TAKEN, ABANDONED, .AcqRel, .Acquire) }
+    if taken { .Some(TAKEN) } else { .None }
+}
+
+priv fn open_release(move o: Open) {
+    let Open { id: _, fate } = move o
+    std.sync.Shared.release_atomic(move fate)
+}
+
+/// The next deadline of a question that is still open.
+priv fn due_first<R>(mut q: Questions<R>) -> Option<Due> {
+    loop {
+        let .Some(d) = q.due.peek_cloned() else { return .None }
+        if due_open(q, d) { return .Some(d) }
+        let _ = q.due.pop()
+    }
+}
+
+priv fn due_open<R>(q: Questions<R>, d: Due) -> bool {
+    match q.open.view_linear()[d.slot] { .Some(o) => o.id == d.id, .None => false }
+}
+
+/// Drops the deadlines of questions that are over.
+priv fn due_sweep<R>(mut q: Questions<R>) {
+    let live: std.BinaryHeap<Due> = std.BinaryHeap.new()
+    loop {
+        let .Some(d) = q.due.pop() else { break }
+        if due_open(q, d) { live.push(d) }
+    }
+    q.due = move live
+}

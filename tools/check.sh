@@ -9,7 +9,15 @@ blood check
 lint=$(blood lint 2>&1)
 if grep -q 'lint\[' <<<"$lint"; then echo "$lint"; exit 1; fi
 blood test
+python3 tools/handlers.py
 [ "$(blood run --release bank.main 2>&1)" = "two pints of O-, coming up" ] || { echo "FAIL: the bank"; exit 1; }
+# The vault, for real: each line is a program of its own, so only the files remember.
+blood build vault.main --release -o "${vault:=$(mktemp -d)/vault}" >/dev/null
+said=$(cd "$(dirname "$vault")" && for args in "give O- 3" "take O- 2" "take O- 2" "give O- 4"; do "$vault" $args; done 2>&1)
+[ "$said" = "thank you, that makes 3 of O-
+2 of O-, coming up
+we don't have 2 of O-
+thank you, that makes 5 of O-" ] || { echo "FAIL: the vault said: $said"; exit 1; }
 # The README shows the bank's fridge, so it has to be the real one.
 python3 - <<'PY'
 import re, sys
@@ -48,12 +56,13 @@ print("web: a page opened, talked, read the room and heard it all live")
 PY
 blood run --release art.main | cmp - docs/heart.svg || { echo "FAIL: docs/heart.svg is out of date"; exit 1; }
 
-# refuses NAME CODE HANDLER: a room whose handler is HANDLER must be refused with CODE.
+# refuses NAME CODE HANDLER: a room whose handler is HANDLER must be refused with CODE. An empty CODE means
+# it must compile, and "waits" that it compiles but tools/handlers.py finds it.
 refuses() {
   local dir out
   dir=$(mktemp -d)
   mkdir "$dir/atria" "$dir/app"
-  cp package.blood lib.blood reply.blood queue.blood context.blood shard.blood system.blood explore.blood "$dir/atria/"
+  cp $(ls *.blood | grep -v -e _tests.blood -e workspace.blood) "$dir/atria/"
   echo 'Workspace { members: ["atria", "app"] }' >"$dir/workspace.blood"
   echo 'Package { name: "app", deps: [Dep { name: "atria" }] }' >"$dir/app/package.blood"
   cat >"$dir/app/app.blood" <<BLOOD
@@ -69,10 +78,25 @@ impl atria.Actor<u64, Msg, atria.NoWork> for Room {
     }
     fn close(move me: Room) {}
 }
+fn one() -> u64 { two() + 1 }
+fn two() -> u64 { three() + 1 }
+fn three() -> u64 {
+    let ch: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    let got = try ch.recv()
+    std.sync.Channel.release(move ch)
+    got.ok() ?? 0
+}
 BLOOD
-  out=$(cd "$dir" && blood check 2>&1) || true
+  if [ "$2" = waits ]; then
+    out=$(cd "$dir" && blood check 2>&1 && python3 "$OLDPWD/tools/handlers.py" 2>&1) && { echo "FAIL: nobody noticed $1"; exit 1; }
+  else
+    out=$(cd "$dir" && blood check 2>&1) || true
+  fi
   rm -rf "$dir"
-  if [ -z "$2" ]; then
+  if [ "$2" = waits ]; then
+    grep -q 'app.blood:.*can wait in std.sync.Channel.recv,' <<<"$out" || { echo "FAIL: $1 should be found"; echo "$out"; exit 1; }
+    echo "found, as it should be: $1"
+  elif [ -z "$2" ]; then
     grep -q '^ok' <<<"$out" || { echo "FAIL: $1 should compile"; echo "$out"; exit 1; }
     echo "compiles: $1"
   else
@@ -84,4 +108,5 @@ refuses "a handler that answers" "" 'let _ = reply.send(me.n)'
 refuses "a handler that forgets to answer" linear_not_consumed 'me.n += 1'
 refuses "a handler that sleeps" service_wiring 'std.sys.Clock.sleep(std.time.millis(1)); let _ = reply.send(me.n)'
 refuses "a handler that reads the clock" service_wiring 'let _ = reply.send(std.sys.Clock.now())'
+refuses "a handler that waits on a raw channel, three calls down" waits 'let _ = reply.send(one())'
 echo "all good"

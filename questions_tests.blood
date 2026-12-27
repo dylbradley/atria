@@ -1,0 +1,183 @@
+namespace atria
+
+test "one thread hears many answers, in the order they come" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Table, str, TableMsg, (Vec<u64>, u64, bool)>(Config { workers: 3, mailbox: 10_000 }) { tables =>
+            let first: Questions<u64> = Questions.new()
+            let second: Questions<u64> = Questions.new()
+            for i in 0..100 { let _ = try first.ask(tables, "$i", std.time.millis(5_000)) { move reply => TableMsg.Play { who: i, reply } } }
+            let open = first.waiting()
+            let heard: Vec<u64> = []
+            for i in [7u64, 90u64, 3u64] {
+                let _ = try second.ask(tables, "$i", std.time.millis(1_000)) { move reply => TableMsg.Play { who: i + 10_000, reply } }
+                if first.next() is .Some(x) { if x.1 == .Ok(i + 10_000) { heard.push(x.0) } }
+                if second.next() is .Some(x) { if x.1 == .Ok(i) { heard.push(x.0) } }
+            }
+            let done = second.next().is_none()
+            Questions.release(move second)
+            Questions.release(move first)
+            (heard, open, done)
+        }
+        assert got == ([7, 0, 90, 1, 3, 2], 100, true)
+    }
+}
+
+/// How each of these ends, by number.
+fn endings(rooms: System<u64, RoomMsg, u64>) -> Vec<str> needs { std.sys.Clock } {
+    let q: Questions<u64> = Questions.new()
+    let out: Vec<str> = []
+    let _ = try q.ask(rooms, 1, std.time.millis(100)) { move reply => RoomMsg.Count { reply } }
+    let _ = try q.ask(rooms, 1, std.time.millis(100)) { move reply => RoomMsg.Shrug { reply } }
+    let _ = try q.ask(rooms, 1, std.time.millis(0)) { move reply =>
+        // Too late before it is even sent.
+        wait(1)
+        RoomMsg.Count { reply }
+    }
+    loop {
+        let .Some(x) = q.next() else { break }
+        out.push("${x.0} ${x.1}")
+    }
+    Questions.release(move q)
+    out
+}
+
+test "a refusal is heard at once, and a question that was never sent isn't one" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run_with<Room, u64, RoomMsg, u64, (Vec<str>, u64)>(.{}, { team => nappers(team) }) { rooms =>
+            let start = std.sys.Clock.now()
+            (endings(rooms), elapsed_ms(start))
+        }
+        assert got == (["0 Result.Ok { value: 0 }", "1 Result.Err { error: Error.Refused }"], 1)
+    }
+}
+
+test "questions nobody answers end on time, soonest first" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Table, str, TableMsg, (Vec<u64>, u64, bool, Result<u64, Error>)>(.{}) { tables =>
+            let q: Questions<u64> = Questions.new()
+            let start = std.sys.Clock.now()
+            for i in 0..5 { let _ = try q.ask(tables, "$i", std.time.millis(50 - 10 * i.to_i64())) { move reply => TableMsg.Play { who: i, reply } } }
+            let out: Vec<u64> = []
+            let honest = true
+            for _ in 0..5 {
+                let .Some(x) = q.next() else { break }
+                out.push(x.0)
+                if x.1 != .Err(.Timeout) { honest = false }
+            }
+            let took = elapsed_ms(start)
+            // Nobody waits at table 0 any more, so the second player isn't told of one.
+            let late = try { tables.ask("0", std.time.millis(10)) { move reply => TableMsg.Play { who: 9, reply } }? }
+            Questions.release(move q)
+            (out, took, honest, late)
+        }
+        assert got == ([4, 3, 2, 1, 0], 50, true, .Ok(0))
+    }
+}
+
+// No worker runs here, so nothing is ever taken from the mailbox.
+test "a question still in line when time is up never runs, and one without room isn't asked" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let config = Config { workers: 1, mailbox: 1, outbox: 1 }
+        let rooms: System<u64, RoomMsg, u64> = system_new(config, false)
+        let q: Questions<u64> = Questions.new()
+        let asked = try { q.ask(rooms, 1, std.time.millis(5)) { move reply => RoomMsg.Count { reply } }? }
+        let full = try { q.ask(rooms, 1, std.time.millis(5)) { move reply => RoomMsg.Count { reply } }? }
+        let end = q.next()
+        let w: Worker<u64, Room, RoomMsg, u64> = worker_new(0, config, rooms)
+        let queued = rooms.team.inboxes.view_linear()[0].try_recv()
+        match move queued {
+            .Ok(e) => accept(mut w, rooms, move e),
+            .Err(_) => (),
+        }
+        let actors = worker_close(move w)
+        let more = q.next()
+        Questions.release(move q)
+        system_release(move rooms)
+        assert asked == .Ok(0)
+        assert full == .Err(.Full)
+        assert end == .Some((0, .Err(.Expired)))
+        assert actors == 0
+        assert more == .None
+    }
+}
+
+fn asker(tables: System<str, TableMsg, NoWork>, out: std.sync.Channel<str>) needs { std.sys.Clock } {
+    let q: Questions<u64> = Questions.new()
+    for i in 0..3 { let _ = try q.ask(tables, "$i", std.time.millis(60_000)) { move reply => TableMsg.Play { who: i, reply } } }
+    loop {
+        let .Some(x) = q.next() else { break }
+        let _ = out.try_send("${x.1}")
+    }
+    Questions.release(move q)
+}
+
+test "a cancelled caller hears about each of its questions" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let out: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move out)
+        let start = std.sys.Clock.now()
+        let _ = run<Table, str, TableMsg, u64>(.{}) { tables =>
+            scope {
+                let task = fork { asker(tables, out) }
+                wait(5)
+                std.tasks.Task.cancel(move task)
+            }
+            0
+        }
+        assert elapsed_ms(start) < 10
+        for _ in 0..3 { assert out.try_recv() == .Ok("Result.Err { error: Error.Timeout }") }
+        assert out.try_recv().is_err()
+    }
+}
+
+test "threads: ten thousand questions wait at once, on one thread" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let got = run<Table, str, TableMsg, (u64, u64)>(Config { mailbox: 20_000 }) { tables =>
+            let first: Questions<u64> = Questions.new()
+            let second: Questions<u64> = Questions.new()
+            for i in 0..10_000 { let _ = try first.ask(tables, "$i", std.time.millis(60_000)) { move reply => TableMsg.Play { who: i, reply } } }
+            let waiting = first.waiting()
+            for i in 0..10_000 { let _ = try second.ask(tables, "$i", std.time.millis(60_000)) { move reply => TableMsg.Play { who: i, reply } } }
+            let right: u64 = 0
+            loop {
+                let .Some(x) = first.next() else { break }
+                if x.1 == .Ok(x.0) { right += 1 }
+            }
+            Questions.release(move second)
+            Questions.release(move first)
+            (waiting, right)
+        }
+        assert got == (10_000, 10_000)
+    }
+}
+
+test "threads: an actor and the questions it answered agree on how many were heard" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let (heard, sent, ended) = run<Teller, u64, RoomMsg, (u64, u64, u64)>(Config { workers: 1 }) { all =>
+            let q: Questions<u64> = Questions.new()
+            let heard: u64 = 0
+            let ended: u64 = 0
+            let asked: u64 = 0
+            for i in 0..20_000 {
+                // Deadlines around how long an answer takes, a few at a time.
+                let one = try q.ask(all, 1, if i % 100 == 0 { std.time.millis(20_000) } else { std.time.Duration { ns: (i % 90).to_i64() * 1000 } }) { move reply => RoomMsg.Slow { reply } }
+                if one.is_ok() { asked += 1 }
+                while q.waiting() > i % 7 {
+                    let .Some(x) = q.next() else { break }
+                    ended += 1
+                    if x.1.is_ok() { heard += 1 }
+                }
+            }
+            loop {
+                let .Some(x) = q.next() else { break }
+                ended += 1
+                if x.1.is_ok() { heard += 1 }
+            }
+            Questions.release(move q)
+            if ended != asked { heard = 0 }
+            (heard, all.ask(1, std.time.millis(20_000)) { move reply => RoomMsg.Count { reply } } ?? 0, ended)
+        }
+        assert heard == sent
+        assert heard >= 200 && ended > heard
+    }
+}

@@ -4,7 +4,7 @@ namespace atria
 
 test "a worker that slept doesn't fire a new timer early" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let got = run<Room, u64, RoomMsg, u64, Result<(u64, u64), Error>>(Config { workers: 1 }) { rooms =>
+        let got = run_with<Room, u64, RoomMsg, u64, Result<(u64, u64), Error>>(Config { workers: 1 }, { team => nappers(team) }) { rooms =>
             try {
                 rooms.tell(1, .Join { user: 1 })?
                 wait(2_700)
@@ -74,7 +74,7 @@ test "a room that cancelled its only job can be forgotten" {
 
 test "a question that took too long to write never joins the line" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let got = run<Room, u64, RoomMsg, u64, Result<u64, Error>>(Config { workers: 1 }) { rooms =>
+        let got = run_with<Room, u64, RoomMsg, u64, Result<u64, Error>>(Config { workers: 1 }, { team => nappers(team) }) { rooms =>
             try rooms.ask(1, std.time.millis(5)) { move reply =>
                 wait(20)
                 RoomMsg.Count { reply }
@@ -86,47 +86,49 @@ test "a question that took too long to write never joins the line" (seed: u64) {
 
 test "a finished job still counts when its helper is cancelled at a full mailbox" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let rooms: System<u64, RoomMsg, u64> = system_new(1, 1, 4)
-        let s: Shard<u64, Room, RoomMsg, u64> = shard_new(.{}, 0)
-        let pending = first_job(mut s)
-        for _ in 0..4 { let _ = rooms.jobs.try_send(Assigned { worker: 0, pending, job: 1 }) }
+        let config = Config { workers: 1, mailbox: 1, outbox: 4 }
+        let rooms: System<u64, RoomMsg, u64> = system_new(config, false)
+        let w: Worker<u64, Room, RoomMsg, u64> = worker_new(0, config, rooms)
+        let pending = first_job(mut w.shard)
+        for _ in 0..4 { let _ = rooms.team.jobs.try_send(Assigned { worker: 0, pending, job: 1 }) }
         let _ = try rooms.tell(2, .Kick)
         scope {
-            let helper = fork { rooms.work() { move ms => nap(ms) } }
+            let helper = fork { nappers(rooms.team) }
             wait(10)
             std.tasks.Task.cancel(move helper)
         }
-        let result = rooms.late.view_linear()[0].try_recv()
+        let result = rooms.team.late.view_linear()[0].try_recv()
         match move result {
-            .Ok(e) => accept(mut s, move e),
+            .Ok(e) => accept(mut w, rooms, move e),
             .Err(_) => (),
         }
-        let still_waiting = shard_wants(s, pending)
-        let not_begun = rooms.jobs.len()
-        let _ = shard_close(move s)
+        let still_waiting = shard_wants(w.shard, pending)
+        let not_begun = rooms.team.jobs.len()
+        let _ = worker_close(move w)
         system_release(move rooms)
         assert !still_waiting
         assert not_begun == 3
     }
 }
 
-// No worker runs here, so the test can look in the mailbox itself.
+// No worker task runs here, so the test can look in the mailbox itself.
 test "a caller cancelled in line is told the truth: its question never runs" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let rooms: System<u64, RoomMsg, u64> = system_new(1, 4, 1)
+        let config = Config { workers: 1, mailbox: 4, outbox: 1 }
+        let rooms: System<u64, RoomMsg, u64> = system_new(config, false)
         scope {
             let asker = fork { ask_quickly(rooms) }
             wait(1)
             std.tasks.Task.cancel(move asker)
         }
-        let shard: Shard<u64, Room, RoomMsg, u64> = shard_new(.{}, 0)
-        let queued = rooms.inboxes.view_linear()[0].try_recv()
+        let w: Worker<u64, Room, RoomMsg, u64> = worker_new(0, config, rooms)
+        let queued = rooms.team.inboxes.view_linear()[0].try_recv()
         match move queued {
-            .Ok(e) => accept(mut shard, move e),
+            .Ok(e) => accept(mut w, rooms, move e),
             .Err(_) => (),
         }
         // An actor exists only if a handler was about to run.
-        assert shard_close(move shard) == 0
+        assert worker_close(move w) == 0
         system_release(move rooms)
     }
 }
@@ -224,7 +226,7 @@ impl Actor<u64, TimeMsg, NoWork> for Watch {
 
 test "a message an actor sends itself isn't handled in the past" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let got = run<Watch, u64, TimeMsg, NoWork, Result<bool, Error>>(Config { workers: 1 }) { all =>
+        let got = run<Watch, u64, TimeMsg, Result<bool, Error>>(Config { workers: 1 }) { all =>
             wait(700)
             try all.ask(1, std.time.millis(100)) { move reply => TimeMsg.Look { reply } }
         }
@@ -258,7 +260,7 @@ impl Actor<SlowKey, RoomMsg, NoWork> for Deaf {
 
 test "a deadline includes finding the worker" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let got = run<Deaf, SlowKey, RoomMsg, NoWork, Result<u64, Error>>(Config { workers: 1 }) { rooms =>
+        let got = run<Deaf, SlowKey, RoomMsg, Result<u64, Error>>(Config { workers: 1 }) { rooms =>
             try rooms.ask(SlowKey { n: 1 }, std.time.millis(5)) { move reply => RoomMsg.Count { reply } }
         }
         assert got == .Err(.Expired)
@@ -324,24 +326,22 @@ test "a hang-up without an answer is a refusal" {
     assert got == .Err(.Refused)
 }
 
+fn counted_naps(team: Team<u64, RoomMsg, u64>, jobs: std.sync.Atomic<u64>) needs { std.tasks.Tasks, std.sys.Clock } {
+    team.work(1) { move ms =>
+        let _ = jobs.fetch_add(1, .AcqRel)
+        nap(ms)
+    }
+}
+
 test "a cancelled helper finishes its job and begins no other, even with room for results" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let begun = run<Room, u64, RoomMsg, u64, (u64, u64)>(Config { workers: 1, mailbox: 8 }) { rooms =>
-            let jobs = std.sync.Atomic.new<u64>(0)
-            let before: u64 = 0
-            scope {
-                let helper = fork { rooms.work() { move ms =>
-                    let _ = jobs.fetch_add(1, .AcqRel)
-                    nap(ms)
-                } }
-                for i in 0..4 { let _ = try rooms.tell(i, .Lookup { ms: 10 }) }
-                wait(1)
-                before = jobs.load(.Acquire)
-                std.tasks.Task.cancel(move helper)
-            }
-            (before, jobs.load(.Acquire))
+        let jobs = std.sync.Atomic.new<u64>(0)
+        let before = run_with<Room, u64, RoomMsg, u64, u64>(Config { workers: 1, mailbox: 8 }, { team => counted_naps(team, jobs) }) { rooms =>
+            for i in 0..4 { let _ = try rooms.tell(i, .Lookup { ms: 10 }) }
+            wait(1)
+            jobs.load(.Acquire)
         }
-        assert begun == (1, 1)
+        assert (before, jobs.load(.Acquire)) == (1, 1)
     }
 }
 
@@ -393,7 +393,7 @@ impl Actor<u64, LagMsg, NoWork> for Lag {
 
 test "a timer set behind a slow message isn't early" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let got = run<Lag, u64, LagMsg, NoWork, Result<(u64, u64), Error>>(Config { workers: 1 }) { all =>
+        let got = run<Lag, u64, LagMsg, Result<(u64, u64), Error>>(Config { workers: 1 }) { all =>
             try {
                 let start = std.sys.Clock.now()
                 let set = all.ask(1, std.time.millis(500)) { move reply => LagMsg.Begin { reply } }?
@@ -408,7 +408,7 @@ test "a timer set behind a slow message isn't early" (seed: u64) {
 
 test "a timer that fires behind a slow one is told the time it fired" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let got = run<Lag, u64, LagMsg, NoWork, Result<u64, Error>>(Config { workers: 1 }) { all =>
+        let got = run<Lag, u64, LagMsg, Result<u64, Error>>(Config { workers: 1 }) { all =>
             try {
                 let start = std.sys.Clock.now()
                 all.tell(1, .TwoTimers)?
@@ -469,7 +469,7 @@ impl Actor<u64, RoomMsg, NoWork> for Shut {
 
 test "a question no actor was made for never ran" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let got = run<Shut, u64, RoomMsg, NoWork, Result<u64, Error>>(Config { workers: 1 }) { rooms =>
+        let got = run<Shut, u64, RoomMsg, Result<u64, Error>>(Config { workers: 1 }) { rooms =>
             try rooms.ask(1, std.time.millis(5)) { move reply => RoomMsg.Count { reply } }
         }
         assert got == .Err(.Unavailable)
@@ -478,7 +478,7 @@ test "a question no actor was made for never ran" (seed: u64) {
 
 test "tell_within tries once even when its time is up" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let got = run<Deaf, SlowKey, RoomMsg, NoWork, Result<(), Error>>(Config { workers: 1 }) { rooms =>
+        let got = run<Deaf, SlowKey, RoomMsg, Result<(), Error>>(Config { workers: 1 }) { rooms =>
             try rooms.tell_within(SlowKey { n: 1 }, std.time.millis(5), .Kick)
         }
         assert got.is_ok()
@@ -532,7 +532,7 @@ fn rings(nests: System<u64, NestMsg, NoWork>, key: u64) -> u64 needs { std.sys.C
 
 test "a timer set by an actor that was slow to make isn't early" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let got = run<Nest, u64, NestMsg, NoWork, Result<(u64, u64), Error>>(Config { workers: 1 }) { nests =>
+        let got = run<Nest, u64, NestMsg, Result<(u64, u64), Error>>(Config { workers: 1 }) { nests =>
             try {
                 let start = std.sys.Clock.now()
                 let set = nests.ask(1, std.time.millis(500)) { move reply => NestMsg.Set { reply } }?
@@ -546,7 +546,7 @@ test "a timer set by an actor that was slow to make isn't early" (seed: u64) {
 
 test "an actor made just before its worker sleeps is still forgotten on time" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let got = run<Nest, u64, NestMsg, NoWork, Result<u64, Error>>(Config { workers: 1, idle: std.time.millis(5) }) { nests =>
+        let got = run<Nest, u64, NestMsg, Result<u64, Error>>(Config { workers: 1, idle: std.time.millis(5) }) { nests =>
             try {
                 nests.tell(2, .Hatch)?
                 wait(40)

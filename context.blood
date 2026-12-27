@@ -38,8 +38,13 @@ pub linear struct Context<K, M, J> {
     priv now: u64,
     priv owner: Owner,
     priv stopping: bool,
-    /// Whether any request was ever turned down as [[Overloaded]].
-    priv overloaded: bool,
+    /// How many requests were ever turned down as [[Overloaded]].
+    priv overloaded: u64,
+    /// Whether there is a [[Store]] to save in.
+    priv saving: bool,
+    /// Whether this handler asked for a save, and the messages to deliver once it is done.
+    priv save: bool,
+    priv saved: Vec<Pending>,
     /// Whether any handler ever read the time.
     priv looked: std.sync.Atomic<bool>,
     /// The timers and jobs of the actor being handled.
@@ -57,7 +62,7 @@ pub linear struct Context<K, M, J> {
 
 priv fn context_new<K, M: ?Discard + std.Storable, J>(limit: u64, worker: u64) -> Context<K, M, J> {
     Context {
-        worker, now: 0, owner: Owner { slot: 0, life: 0 }, stopping: false, overloaded: false, looked: std.sync.Atomic.new(false), mine: [], limit, held: 0, next_seq: 0,
+        worker, now: 0, owner: Owner { slot: 0, life: 0 }, stopping: false, overloaded: 0, saving: false, save: false, saved: [], looked: std.sync.Atomic.new(false), mine: [], limit, held: 0, next_seq: 0,
         out: queue_new(), jobs: queue_new(), waiting: Vec.new_linear(), free: [],
         alarms: std.BinaryHeap.new(),
     }
@@ -74,7 +79,7 @@ pub fn Context.now<K, M: ?Discard + std.Storable, J>(ctx: Context<K, M, J>) -> u
 pub fn Context.tell<K, M: ?Discard + std.Storable + Message, J>(mut ctx: Context<K, M, J>, move key: K, move msg: M) fails { Overloaded } {
     if queue_len(ctx.out) + ctx.held >= ctx.limit {
         Message.refuse(move msg)
-        ctx.overloaded = true
+        ctx.overloaded += 1
         fail Overloaded { limit: ctx.limit }
     }
     queue_push(mut ctx.out, Outgoing { from: ctx.owner, key, msg })
@@ -94,7 +99,7 @@ pub fn Context.after<K, M: ?Discard + std.Storable + Message, J>(mut ctx: Contex
 /// actor has the same key by then.
 pub fn Context.start<K, M: ?Discard + std.Storable + Message, J>(mut ctx: Context<K, M, J>, move job: J) -> Pending fails { Overloaded } {
     if queue_len(ctx.jobs) >= ctx.limit {
-        ctx.overloaded = true
+        ctx.overloaded += 1
         fail Overloaded { limit: ctx.limit }
     }
     let pending = context_wait(mut ctx, 0, .None)
@@ -113,8 +118,26 @@ pub fn Context.cancel<K, M: ?Discard + std.Storable + Message, J>(mut ctx: Conte
     true
 }
 
-/// Forgets this actor once the handler returns, along with its timers and jobs. The next message to
-/// its key makes a new one.
+/// Saves this actor once the handler returns, without waiting for it. Saves of one actor never overtake
+/// each other, and one that fails is tried again. Only [[run_saved]] saves; elsewhere this does nothing.
+pub fn Context.save<K, M: ?Discard + std.Storable, J>(mut ctx: Context<K, M, J>) { ctx.save = true }
+
+/// Saves this actor as [[Context.save]] does, and delivers `msg` to it once that has worked. To promise
+/// a caller that something is saved, put its [[Reply]] in `msg` and answer then.
+/// Elsewhere than in [[run_saved]] nothing is saved, so `msg` is refused.
+pub fn Context.save_then<K, M: ?Discard + std.Storable + Message, J>(mut ctx: Context<K, M, J>, move msg: M) {
+    if !ctx.saving {
+        Message.refuse(move msg)
+        return
+    }
+    ctx.save = true
+    // Due never: the save delivers it.
+    let pending = context_wait(mut ctx, std.u64.MAX, .Some(move msg))
+    ctx.saved.push(pending)
+}
+
+/// Forgets this actor once the handler returns, along with its timers and jobs, and erases its saved copy
+/// if it has one. The next message to its key makes a new one.
 pub fn Context.stop<K, M: ?Discard + std.Storable, J>(mut ctx: Context<K, M, J>) { ctx.stopping = true }
 
 priv fn context_wait<K, M: ?Discard + std.Storable + Message, J>(mut ctx: Context<K, M, J>, at: u64, move timer: Option<M>) -> Pending {
