@@ -1,0 +1,5 @@
+Package {
+    name: "bank"
+    entry: "bank.main"
+    deps: [Dep { name: "atria" }]
+}

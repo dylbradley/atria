@@ -1,0 +1,32 @@
+namespace atria
+
+// Real threads and the real clock. The other tests use one thread and simulated time.
+
+/// Every client adds to every room, then passes a message through 100 rooms.
+fn stress_client(rooms: System<u64, RoomMsg, u64>, client: u64) -> u64 needs { std.sys.Clock } {
+    let sent: u64 = 0
+    for i in 0..2_000 {
+        let told = try rooms.tell_within(i % 50, std.time.millis(20_000), .Join { user: client })
+        if told.is_ok() { sent += 1 }
+    }
+    let reached = rooms.ask(client * 1000, std.time.millis(20_000)) { move reply => RoomMsg.Pass { left: 100, reply } } ?? 0
+    if reached == client * 1000 + 100 { sent } else { 0 }
+}
+
+test "threads: nothing is lost or handled twice, with tiny mailboxes" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let got = run<Room, u64, RoomMsg, u64, (u64, u64)>(Config { workers: 4, mailbox: 2 }) { rooms =>
+            let sent: u64 = 0
+            scope {
+                let a = fork { stress_client(rooms, 1) }
+                let b = fork { stress_client(rooms, 2) }
+                let c = fork { stress_client(rooms, 3) }
+                sent = std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b) + std.tasks.Task.join_ok(move c)
+            }
+            let counted: u64 = 0
+            for i in 0..50 { counted += count(rooms, i) ?? 0 }
+            (sent, counted)
+        }
+        assert got == (6_000, 6_000)
+    }
+}

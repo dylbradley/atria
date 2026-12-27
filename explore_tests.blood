@@ -1,0 +1,77 @@
+namespace atria
+
+// The matchmaking bug: cancel, search again, and the first search's match arrives.
+
+enum MatchMsg { Search, Cancel, Found { opponent: u64 } }
+
+impl Message for MatchMsg { fn refuse(move m: MatchMsg) { let _ = move m } }
+
+enum Looking { No, Yes { search: Pending, number: u64 } }
+
+/// `careful` cancels the old search; the other one only stops looking.
+struct Player { careful: bool, searches: u64, looking: Looking, matched: Option<u64> }
+
+fn player_handle(mut me: Player, mut ctx: Context<str, MatchMsg, u64>, move msg: MatchMsg) {
+    match move msg {
+        .Search => {
+            if me.looking is .Yes { search: _, number: _ } { return }
+            me.searches += 1
+            me.matched = .None
+            let started = try ctx.start(me.searches)
+            if started is .Ok(search) { me.looking = .Yes { search, number: me.searches } }
+        }
+        .Cancel => {
+            if me.looking is .Yes { search, number: _ } {
+                if me.careful { let _ = ctx.cancel(search) }
+            }
+            me.looking = .No
+        }
+        .Found { opponent } => {
+            if me.looking is .No { return }
+            me.matched = .Some(opponent)
+        }
+    }
+}
+
+struct Hasty { player: Player }
+
+impl Actor<str, MatchMsg, u64> for Hasty {
+    fn close(move me: Hasty) {}
+    fn create(key: str, first: MatchMsg) -> Option<Hasty> { .Some(Hasty { player: Player { careful: false, searches: 0, looking: .No, matched: .None } }) }
+    fn handle(mut me: Hasty, mut ctx: Context<str, MatchMsg, u64>, move msg: MatchMsg) { player_handle(mut me.player, mut ctx, move msg) }
+}
+
+struct Careful { player: Player }
+
+impl Actor<str, MatchMsg, u64> for Careful {
+    fn close(move me: Careful) {}
+    fn create(key: str, first: MatchMsg) -> Option<Careful> { .Some(Careful { player: Player { careful: true, searches: 0, looking: .No, matched: .None } }) }
+    fn handle(mut me: Careful, mut ctx: Context<str, MatchMsg, u64>, move msg: MatchMsg) { player_handle(mut me.player, mut ctx, move msg) }
+}
+
+fn ana(client: u64, step: u64) -> Option<Event<str, MatchMsg>> {
+    match step {
+        0 => .Some(Event.new("ana", MatchMsg.Search, "Ana searches")),
+        1 => .Some(Event.new("ana", MatchMsg.Cancel, "Ana cancels")),
+        2 => .Some(Event.new("ana", MatchMsg.Search, "Ana searches again")),
+        _ => .None,
+    }
+}
+
+/// Search `n` finds opponent `n`, so a match from an old search shows.
+fn found(move search: u64) -> MatchMsg { .Found { opponent: search } }
+
+fn current(p: Player) -> bool {
+    let .Some(opponent) = p.matched else { return true }
+    match p.looking { .Yes { search: _, number } => opponent == number, .No => true }
+}
+
+test "a stale match is found, with the shortest story" {
+    let r = explore<Hasty, str, MatchMsg, u64>(.{}, 1, ana, found) { _, h => current(h.player) }
+    assert r.to_str() == "breaks after 4 steps:\n  1. Ana searches\n  2. Ana cancels\n  3. Ana searches again\n  4. job 1 finishes"
+}
+
+test "cancelling the search fixes it in every order" {
+    let r = explore<Careful, str, MatchMsg, u64>(.{}, 1, ana, found) { _, c => current(c.player) }
+    assert r.is_proved()
+}

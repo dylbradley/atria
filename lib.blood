@@ -1,0 +1,69 @@
+/// Many small actors, one owner each, run by a few worker tasks.
+///
+/// An actor is a value with a key: a room, a player, a device. It handles one message at a time and
+/// nothing else can touch its state. Write an [[Actor]], then talk to it through [[run]].
+///
+/// A handler has no `needs`, so it can't sleep, read a clock, reach the network or ask another actor.
+/// That lets [[explore]] run the same handler in every message order. Blood doesn't track waiting on
+/// a raw `std.sync.Channel`, so a handler could still block its worker with one. Don't.
+namespace atria
+
+/// A message an actor can receive.
+pub trait Message {
+    /// Gives up on a message that no actor will handle: the actor's worker was full or stopping, or
+    /// the caller stopped waiting. Pass any [[Reply]] inside to [[Reply.refuse]], so its caller hears.
+    fn refuse(move m: Self)
+}
+
+/// State with a key, changed only by its own messages. `J` is the slow work it can start with
+/// [[Context.start]]; use [[NoWork]] when there is none.
+pub trait Actor<K, M: ?Discard, J> {
+    /// Makes the state for `key` when a message arrives and no actor is there. Return `.None` to
+    /// refuse a message that shouldn't bring an actor to life, such as leaving a room.
+    fn create(key: K, first: M) -> Option<Self>
+    /// Handles one message.
+    fn handle(mut me: Self, mut ctx: Context<K, M, J>, move msg: M)
+    /// The actor stopped, was idle too long, or the system is stopping. Its state goes with it, so
+    /// refuse any [[Reply]] it still holds. Usually empty.
+    fn close(move me: Self)
+}
+
+/// The slow work of an actor that has none.
+@derive(Copy, Eq, Show)
+pub struct NoWork { priv unit: bool = false }
+
+/// Why a message wasn't answered. All but `Timeout` and `Refused` promise that no handler ran, so
+/// sending again is safe.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The worker's mailbox was full. For [[System.ask]], it stayed full until the deadline.
+    Full,
+    /// The system is stopping, or [[Actor.create]] returned `.None`.
+    Unavailable,
+    /// The deadline passed while the message was still queued. It will never be handled.
+    Expired,
+    /// The deadline passed after the handler took the message. It may have changed the actor.
+    Timeout,
+    /// The handler took the message and gave up on the reply.
+    Refused,
+}
+
+/// Whether a handler may have run, so that sending again could repeat its effect.
+pub fn Error.may_have_run(e: Error) -> bool { e is .Timeout | .Refused }
+
+/// Too much is already queued on this actor's worker.
+@derive(Copy, Eq, Show)
+pub struct Overloaded { pub limit: u64 }
+
+/// Limits for [[run]].
+@derive(Copy, Eq, Show)
+pub struct Config {
+    /// Worker tasks. Each owns the actors whose keys route to it.
+    pub workers: u64 = 4,
+    /// Messages waiting per worker before senders are told `Full`.
+    pub mailbox: u64 = 1024,
+    /// Messages, and separately jobs, that one worker's actors can have waiting to go out.
+    pub outbox: u64 = 1024,
+    /// Forgets an actor this long after its last message, if it has no timer or job. Zero keeps it.
+    pub idle: std.time.Duration = std.time.Duration { ns: 0 },
+}

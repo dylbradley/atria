@@ -1,0 +1,37 @@
+/// A first-in, first-out queue that can hold linear values.
+namespace atria
+
+priv linear struct Queue<T> { priv front: Vec<T>, priv back: Vec<T> }
+
+priv fn queue_new<T: ?Discard>() -> Queue<T> { Queue { front: Vec.new_linear(), back: Vec.new_linear() } }
+
+priv fn queue_len<T: ?Discard>(q: Queue<T>) -> u64 { q.front.len() + q.back.len() }
+
+priv fn queue_push<T: ?Discard>(mut q: Queue<T>, move x: T) { q.back.push_linear(move x) }
+
+/// Puts back the value just popped.
+priv fn queue_unpop<T: ?Discard>(mut q: Queue<T>, move x: T) { q.front.push_linear(move x) }
+
+priv fn queue_pop<T: ?Discard>(mut q: Queue<T>) -> Option<T> {
+    if q.front.len() == 0 { reverse_into(mut q.back, mut q.front) }
+    take_last(mut q.front)
+}
+
+/// Everything left, in no useful order, to be disposed of.
+priv fn queue_into_parts<T: ?Discard>(move q: Queue<T>) -> (Vec<T>, Vec<T>) {
+    let Queue { front, back } = move q
+    (move front, move back)
+}
+
+priv fn reverse_into<T: ?Discard>(mut from: Vec<T>, mut to: Vec<T>) {
+    loop {
+        let last = take_last(mut from)
+        let .Some(x) = move last else { return }
+        to.push_linear(move x)
+    }
+}
+
+priv fn take_last<T: ?Discard>(mut v: Vec<T>) -> Option<T> {
+    let got = try v.pop_linear()
+    match move got { .Ok(x) => .Some(move x), .Err(_) => .None }
+}

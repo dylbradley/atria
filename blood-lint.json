@@ -1,0 +1,4 @@
+{
+    "lexicon": true,
+    "affine": ["atria.System", "atria.Started", "atria.Assigned", "atria.Looking", "atria.MatchMsg", "bank.Fridge"]
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "chat"
+    entry: "chat.main"
+    deps: [Dep { name: "atria" }]
+}

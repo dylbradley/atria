@@ -1,0 +1,5 @@
+Package {
+    name: "art"
+    entry: "art.main"
+    deps: [Dep { name: "atria" }]
+}

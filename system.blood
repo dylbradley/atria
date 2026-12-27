@@ -1,0 +1,337 @@
+/// The running system: worker tasks, the mailboxes between them, and questions from outside.
+namespace atria
+
+/// Messages one turn handles before it looks at the other sources of work.
+priv const BATCH: u64 = 64
+/// How long a worker waits before retrying a full mailbox.
+priv const RETRY_NS: u64 = 200_000
+/// The longest a worker sleeps with nothing to do.
+priv const NAP_NS: u64 = 1_000_000_000
+
+// What became of a question. The caller and the worker race to move it from `QUEUED`.
+priv const QUEUED: u8 = 0
+priv const TAKEN: u8 = 1
+priv const ABANDONED: u8 = 2
+priv const DECLINED: u8 = 3
+
+priv linear enum Envelope<K, M> {
+    Tell { key: K, msg: M },
+    Ask { key: K, msg: M, fate: std.sync.Shared<std.sync.Atomic<u8>> },
+    Done { pending: Pending, msg: M },
+}
+
+priv struct Assigned<J> { worker: u64, pending: Pending, job: J }
+
+/// A handle to running actors, lent to the `body` of [[run]]. Tasks forked inside may share it.
+pub struct System<K, M, J> {
+    priv inboxes: [std.sync.Channel<Envelope<K, M>>],
+    /// One per worker, for a result whose helper was cancelled while the mailbox was full.
+    priv late: [std.sync.Channel<Envelope<K, M>>],
+    priv jobs: view std.sync.Channel<Assigned<J>>,
+}
+
+/// Runs actors of type `A` while `body` runs, then stops them and returns what `body` returned.
+/// `body` can't fail; return a `Result` to report an [[Error]].
+///
+/// Stopping handles the messages `body` had already sent. Whatever else is still waiting may be
+/// refused: timers, jobs, and messages between actors, even ones accepted earlier. If actors start
+/// jobs, `body` must run [[System.work]].
+pub fn run<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable, M: ?Discard + std.Storable + std.Portable + Message, J: std.Portable, R: std.Storable>(
+    config: Config, body: |System<K, M, J>| -> R from {},
+) -> R needs { std.tasks.Tasks, std.sys.Clock } {
+    let workers = std.num.max(config.workers, 1)
+    let inboxes: Vec<std.sync.Channel<Envelope<K, M>>> = Vec.new_linear()
+    for _ in 0..workers { inboxes.push_linear(std.sync.Channel.new(std.num.max(config.mailbox, 1))) }
+    let late: Vec<std.sync.Channel<Envelope<K, M>>> = Vec.new_linear()
+    for _ in 0..workers { late.push_linear(std.sync.Channel.unbounded()) }
+    let jobs: std.sync.Channel<Assigned<J>> = std.sync.Channel.new(std.num.max(config.outbox, 1))
+    let out = scope {
+        let crew = fork { crew<A, K, M, J>(config, inboxes.view_linear(), late.view_linear(), jobs) }
+        let result = body(System { inboxes: inboxes.view_linear(), late: late.view_linear(), jobs })
+        for i in 0..workers { std.sync.Channel.close(inboxes.view_linear()[i]) }
+        std.tasks.Task.join_ok(move crew)
+        result
+    }
+    std.sync.Channel.release(move jobs)
+    Vec.drain_with(move inboxes) { move ch => std.sync.Channel.close_drain(move ch) { move e => envelope_refuse(move e) } }
+    Vec.drain_with(move late) { move ch => std.sync.Channel.close_drain(move ch) { move e => envelope_refuse(move e) } }
+    out
+}
+
+/// Carries out jobs from [[Context.start]], one at a time, sending each result back to the actor
+/// that asked. `job` may wait and use the caller's services. Fork it, once per job to run at a time.
+///
+/// It returns only when its task is cancelled, so end with `Task.cancel`. `Task.join` would wait
+/// forever, and so would [[run]]:
+///
+/// ```blood
+/// let helper = fork { rooms.work() { move job => look_up(job) } }
+/// ```
+pub fn System.work<K: std.Portable, M: ?Discard + std.Portable + Message, J: std.Portable>(sys: System<K, M, J>, job: |move J| -> M) {
+    loop {
+        let got = try sys.jobs.recv()
+        let .Ok(next) = move got else { return }
+        let Assigned { worker, pending, job: given } = move next
+        // Waiting here is safe: a worker never waits for whoever runs its jobs.
+        match move sys.inboxes[worker].send(Envelope.Done { pending, msg: job(move given) }) {
+            .Ok(_) => (),
+            // Cancelled while the mailbox was full. This job is done and its actor should hear so,
+            // but don't begin another.
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                send_late(sys.late[worker], move item)
+                return
+            }
+        }
+    }
+}
+
+priv fn send_late<K: std.Portable, M: ?Discard + std.Portable + Message>(late: std.sync.Channel<Envelope<K, M>>, move e: Envelope<K, M>) {
+    match move late.try_send(move e) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => envelope_refuse(move item),
+        .Err(.Closed { item }) => envelope_refuse(move item),
+    }
+}
+
+/// Sends `msg` to the actor at `key` without waiting.
+pub fn System.tell<K: std.Hash + std.Portable, M: ?Discard + std.Portable + Message, J>(sys: System<K, M, J>, move key: K, move msg: M) fails { Error } {
+    let to = route(key, sys.inboxes.len())
+    match move sys.inboxes[to].try_send(Envelope.Tell { key, msg }) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => { envelope_refuse(move item); fail .Full },
+        .Err(.Closed { item }) => { envelope_refuse(move item); fail .Unavailable },
+    }
+}
+
+/// Sends `msg` to the actor at `key`, waiting up to `timeout` for room in its worker's mailbox.
+pub fn System.tell_within<K: std.Hash + std.Portable, M: ?Discard + std.Portable + Message, J>(sys: System<K, M, J>, move key: K, timeout: std.time.Duration, move msg: M) needs { std.sys.Clock } fails { Error } {
+    let deadline = std.sys.Clock.now() + std.num.max(timeout.ns, 0).to_u64()
+    let to = route(key, sys.inboxes.len())
+    if post(sys.inboxes[to], Envelope.Tell { key, msg }, deadline) is .Some(e) { fail e }
+}
+
+/// Asks the actor at `key` a question. `timeout` covers everything: finding room in the mailbox,
+/// waiting in line and being answered. `make` builds the message around the [[Reply]]; it isn't
+/// interrupted, so keep it quick.
+///
+/// Handlers can't call this: it needs a clock, and [[Actor.handle]] has none.
+pub fn System.ask<K: std.Hash + std.Portable, M: ?Discard + std.Portable + Message, J, R: std.Portable>(
+    sys: System<K, M, J>, move key: K, timeout: std.time.Duration, make: |move Reply<R>| -> M,
+) -> R needs { std.sys.Clock } fails { Error } {
+    let deadline = std.sys.Clock.now() + std.num.max(timeout.ns, 0).to_u64()
+    let to = route(key, sys.inboxes.len())
+    let answers = std.sync.Channel.new<R>(1)
+    let fate = std.sync.Shared.new_atomic<u8>(QUEUED)
+    let question = Envelope.Ask { key, msg: make(Reply { sink: .Some(answers.sink()) }), fate: fate.share() }
+    // `make` may have used up the time.
+    let refused = if std.sys.Clock.now() > deadline {
+        envelope_refuse(move question)
+        Option.Some(Error.Expired)
+    } else { post(sys.inboxes[to], move question, deadline) }
+    let answer: Result<R, Error> = match refused {
+        .Some(e) => .Err(e),
+        .None => await_answer(answers, fate, deadline),
+    }
+    std.sync.Channel.release(move answers)
+    std.sync.Shared.release_atomic(move fate)
+    answer?
+}
+
+priv fn await_answer<R: std.Portable>(answers: std.sync.Channel<R>, fate: std.sync.Shared<std.sync.Atomic<u8>>, deadline: u64) -> Result<R, Error> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let left = if deadline > now { deadline - now } else { 0 }
+    let got = answers.recv_timeout(left)
+    match move got {
+        .Ok(v) => .Ok(move v),
+        .Err(why) => {
+            // Take the question back if no worker has it yet. That also covers a caller that was
+            // cancelled, which `recv_timeout` reports as `Closed`.
+            let (_, gave_up) = fate.with { f => f.compare_exchange(QUEUED, ABANDONED, .AcqRel, .Acquire) }
+            if gave_up { return .Err(if why is .Timeout { Error.Expired } else { Error.Unavailable }) }
+            // Still open means the handler may yet answer. Look at this first: an answer sent before
+            // the close is then sure to be seen below.
+            let closed = answers.is_closed()
+            let late = answers.try_recv()
+            if move late is .Ok(v) { return .Ok(move v) }
+            let state = fate.with { f => f.load(.Acquire) }
+            if state == DECLINED { return .Err(.Unavailable) }
+            .Err(if closed { Error.Refused } else { Error.Timeout })
+        }
+    }
+}
+
+/// Puts `e` in `inbox`, retrying until `deadline`. Refuses it and says why on failure.
+priv fn post<K: std.Portable, M: ?Discard + std.Portable + Message>(inbox: std.sync.Channel<Envelope<K, M>>, move e: Envelope<K, M>, deadline: u64) -> Option<Error> needs { std.sys.Clock } {
+    let item = move e
+    let pause: i64 = 20_000
+    loop {
+        match move inbox.try_send(move item) {
+            .Ok(_) => return .None,
+            .Err(.Closed { item: back }) => {
+                envelope_refuse(move back)
+                return .Some(.Unavailable)
+            }
+            .Err(.Full { item: back }) => {
+                let now = std.sys.Clock.now()
+                if now >= deadline {
+                    envelope_refuse(move back)
+                    return .Some(.Full)
+                }
+                item = move back
+                std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(pause, (deadline - now).to_i64()) })
+                pause = std.num.min(pause * 2, 1_000_000)
+                if std.sys.Clock.now() > deadline {
+                    envelope_refuse(move item)
+                    return .Some(.Full)
+                }
+            }
+        }
+    }
+}
+
+/// Which worker owns `key`. The top bits are mixed in so that every worker gets a share.
+priv fn route<K: std.Hash>(key: K, workers: u64) -> u64 {
+    let h = std.Hash.hash(key)
+    (h ^ (h >> 32)) % workers
+}
+
+priv fn envelope_refuse<K, M: ?Discard + Message>(move e: Envelope<K, M>) {
+    match move e {
+        .Tell { key: _, msg } => Message.refuse(move msg),
+        .Done { pending: _, msg } => Message.refuse(move msg),
+        .Ask { key: _, msg, fate } => {
+            Message.refuse(move msg)
+            std.sync.Shared.release_atomic(move fate)
+        }
+    }
+}
+
+/// A worker: the only owner of every actor whose key routes to `me`. It never waits to send, so
+/// two workers with full mailboxes can't block each other.
+priv fn own<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable, M: ?Discard + std.Storable + std.Portable + Message, J: std.Portable>(
+    me: u64, config: Config, inboxes: [std.sync.Channel<Envelope<K, M>>], late: [std.sync.Channel<Envelope<K, M>>], jobs: std.sync.Channel<Assigned<J>>,
+) needs { std.sys.Clock } {
+    let shard: Shard<K, A, M, J> = shard_new(config, me)
+    let stuck: Vec<Queue<Envelope<K, M>>> = Vec.new_linear()
+    for _ in 0..inboxes.len() { stuck.push_linear(queue_new()) }
+    loop {
+        let now = std.sys.Clock.now()
+        for _ in 0..BATCH { if !shard_fire(mut shard, now) { break } }
+        loop {
+            let done = late[me].try_recv()
+            let .Ok(e) = move done else { break }
+            accept(mut shard, now, move e)
+        }
+        let next_idle = shard_evict(mut shard, now)
+        flush(mut shard, me, now, inboxes, jobs, mut stuck)
+        let nap = nap_ns(shard_next_alarm(mut shard), next_idle, now)
+        if shard.ctx.held > 0 || queue_len(shard.ctx.jobs) > 0 { nap = std.num.min(nap, RETRY_NS) }
+        if queue_len(shard.ctx.out) > 0 { nap = 0 }
+        let first = inboxes[me].recv_timeout(nap)
+        match move first {
+            .Ok(e) => accept(mut shard, std.sys.Clock.now(), move e),
+            .Err(.Timeout) => continue,
+            .Err(.Closed) => break,
+        }
+        for _ in 1..BATCH {
+            flush(mut shard, me, std.sys.Clock.now(), inboxes, jobs, mut stuck)
+            let more = inboxes[me].try_recv()
+            let .Ok(e) = move more else { break }
+            accept(mut shard, std.sys.Clock.now(), move e)
+        }
+    }
+    Vec.drain_with(move stuck) { move q =>
+        let (older, newer) = queue_into_parts(move q)
+        Vec.drain_with(move older) { move e => envelope_refuse(move e) }
+        Vec.drain_with(move newer) { move e => envelope_refuse(move e) }
+    }
+    let _ = shard_close(move shard)
+}
+
+priv fn nap_ns(alarm: Option<u64>, idle: Option<u64>, now: u64) -> u64 {
+    let at = std.num.min(alarm ?? std.u64.MAX, idle ?? std.u64.MAX)
+    if at <= now { 0 } else { std.num.min(at - now, NAP_NS) }
+}
+
+priv fn accept<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable, M: ?Discard + std.Storable + Message, J>(mut shard: Shard<K, A, M, J>, now: u64, move e: Envelope<K, M>) {
+    match move e {
+        .Tell { key, msg } => { let _ = shard_deliver(mut shard, now, move key, move msg) },
+        .Done { pending, msg } => { let _ = shard_finish(mut shard, now, pending, move msg) },
+        .Ask { key, msg, fate } => {
+            let (_, ours) = fate.with { f => f.compare_exchange(QUEUED, TAKEN, .AcqRel, .Acquire) }
+            if ours && shard_ready(mut shard, now, key, msg) {
+                let _ = shard_deliver(mut shard, now, move key, move msg)
+            } else {
+                // Say so before the caller sees its reply dropped.
+                if ours { fate.with { f => f.store(DECLINED, .Release) } }
+                Message.refuse(move msg)
+            }
+            std.sync.Shared.release_atomic(move fate)
+        }
+    }
+}
+
+/// Sends on what handlers asked for. What doesn't fit stays queued, in order.
+priv fn flush<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable, M: ?Discard + std.Storable + std.Portable + Message, J: std.Portable>(
+    mut shard: Shard<K, A, M, J>, me: u64, now: u64, inboxes: [std.sync.Channel<Envelope<K, M>>], jobs: std.sync.Channel<Assigned<J>>, mut stuck: Vec<Queue<Envelope<K, M>>>,
+) {
+    if shard.ctx.held > 0 {
+        for to in 0..stuck.len() { unstick(mut shard.ctx.held, inboxes[to], mut stuck[to]) }
+    }
+    for _ in 0..BATCH {
+        let next = queue_pop(mut shard.ctx.out)
+        let .Some(o) = move next else { break }
+        let Outgoing { from: _, key, msg } = move o
+        let to = route(key, stuck.len())
+        if to == me {
+            let _ = shard_deliver(mut shard, now, move key, move msg)
+            continue
+        }
+        queue_push(mut stuck[to], Envelope.Tell { key, msg })
+        shard.ctx.held += 1
+        unstick(mut shard.ctx.held, inboxes[to], mut stuck[to])
+    }
+    loop {
+        let next = queue_pop(mut shard.ctx.jobs)
+        let .Some(started) = move next else { break }
+        // A cancelled job, or one whose actor stopped, needn't run.
+        if !shard_wants(shard, started.pending) { continue }
+        let Started { pending, job } = move started
+        match move jobs.try_send(Assigned { worker: me, pending, job }) {
+            .Ok(_) => (),
+            .Err(.Full { item }) => {
+                queue_unpop(mut shard.ctx.jobs, Started { pending, job: move item.job })
+                break
+            }
+            .Err(.Closed { item: _ }) => break,
+        }
+    }
+}
+
+priv fn unstick<K: std.Portable, M: ?Discard + std.Portable + Message>(mut held: u64, inbox: std.sync.Channel<Envelope<K, M>>, mut q: Queue<Envelope<K, M>>) {
+    loop {
+        let next = queue_pop(mut q)
+        let .Some(e) = move next else { return }
+        match move inbox.try_send(move e) {
+            .Ok(_) => held -= 1,
+            .Err(.Closed { item }) => {
+                held -= 1
+                envelope_refuse(move item)
+            }
+            .Err(.Full { item }) => {
+                queue_unpop(mut q, move item)
+                return
+            }
+        }
+    }
+}
+
+priv fn crew<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable, M: ?Discard + std.Storable + std.Portable + Message, J: std.Portable>(
+    config: Config, inboxes: [std.sync.Channel<Envelope<K, M>>], late: [std.sync.Channel<Envelope<K, M>>], jobs: std.sync.Channel<Assigned<J>>,
+) needs { std.tasks.Tasks, std.sys.Clock } {
+    scope {
+        let owners: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for i in 0..inboxes.len() { owners.push_linear(fork { own<A, K, M, J>(i, config, inboxes, late, jobs) }) }
+        Vec.drain_with(move owners) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}

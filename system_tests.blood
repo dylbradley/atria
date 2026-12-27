@@ -1,0 +1,279 @@
+namespace atria
+
+linear enum RoomMsg {
+    Join { user: u64 },
+    Leave { user: u64 },
+    Count { reply: Reply<u64> },
+    /// Counts, but only after slow work.
+    Slow { reply: Reply<u64> },
+    Slept { ms: u64 },
+    KickIn { ms: i64 },
+    Kick,
+    Shrug { reply: Reply<u64> },
+    /// Passes a hot potato to the next room `left` more times.
+    Pass { left: u64, reply: Reply<u64> },
+    Lookup { ms: u64 },
+    CancelLookup,
+    Close,
+}
+
+impl Message for RoomMsg {
+    fn refuse(move m: RoomMsg) {
+        match move m {
+            .Count { reply } => reply.refuse(),
+            .Slow { reply } => reply.refuse(),
+            .Shrug { reply } => reply.refuse(),
+            .Pass { left: _, reply } => reply.refuse(),
+            .Join { user: _ } => (),
+            .Leave { user: _ } => (),
+            .Slept { ms: _ } => (),
+            .KickIn { ms: _ } => (),
+            .Lookup { ms: _ } => (),
+            .Kick | .CancelLookup | .Close => (),
+        }
+    }
+}
+
+struct Room { key: u64, members: Vec<u64>, slept: u64, lookup: Option<Pending> }
+
+impl Actor<u64, RoomMsg, u64> for Room {
+    fn close(move me: Room) {}
+    fn create(key: u64, first: RoomMsg) -> Option<Room> {
+        if first is .Leave { user: _ } { return .None }
+        .Some(Room { key, members: [], slept: 0, lookup: .None })
+    }
+    fn handle(mut me: Room, mut ctx: Context<u64, RoomMsg, u64>, move msg: RoomMsg) {
+        match move msg {
+            .Join { user } => me.members.push(user),
+            .Leave { user } => me.members.retain { u => u != user },
+            .Count { reply } => { let _ = reply.send(me.members.len() + me.slept) },
+            .Slow { reply } => { let _ = reply.send(me.slept) },
+            .Slept { ms } => me.slept += ms,
+            .KickIn { ms } => { let _ = ctx.after(std.time.millis(ms), .Kick) },
+            .Kick => me.members.clear(),
+            .Shrug { reply } => reply.refuse(),
+            .Pass { left, reply } => {
+                if left == 0 { let _ = reply.send(me.key) } else {
+                    ctx.tell(me.key + 1, .Pass { left: left - 1, reply }) ?? ()
+                }
+            }
+            .Lookup { ms } => me.lookup = try { .Some(ctx.start(ms)?) } catch { Overloaded { .. } => .None },
+            .CancelLookup => if me.lookup is .Some(p) { let _ = ctx.cancel(p) },
+            .Close => ctx.stop(),
+        }
+    }
+}
+
+fn nap(ms: u64) -> RoomMsg needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    .Slept { ms }
+}
+
+fn count(rooms: System<u64, RoomMsg, u64>, key: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    rooms.ask(key, std.time.millis(1000)) { move reply => RoomMsg.Count { reply } }?
+}
+
+fn wait(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+fn elapsed_ms(since: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - since) / 1_000_000 }
+
+test "a room counts its own members" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Room, u64, RoomMsg, u64, Result<(u64, u64), Error>>(Config { workers: 3 }) { rooms =>
+            try {
+                for u in 0..5 { rooms.tell(1, .Join { user: u })? }
+                rooms.tell(2, .Join { user: 9 })?
+                (count(rooms, 1)?, count(rooms, 2)?)
+            }
+        }
+        assert got? == (5, 1)
+    }
+}
+
+test "leaving a room that isn't there doesn't make one" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Room, u64, RoomMsg, u64, Result<u64, Error>>(Config { workers: 3 }) { rooms =>
+            try {
+                rooms.tell(1, .Join { user: 1 })?
+                rooms.tell(1, .Leave { user: 1 })?
+                rooms.tell(5, .Leave { user: 1 })?
+                count(rooms, 1)?
+            }
+        }
+        assert got? == 0
+    }
+}
+
+test "a handler that shrugs says so at once" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Room, u64, RoomMsg, u64, (Error, u64)>(Config { workers: 3 }) { rooms =>
+            let start = std.sys.Clock.now()
+            let e = try { let _ = rooms.ask(1, std.time.millis(1000)) { move reply => RoomMsg.Shrug { reply } }?; Error.Full } catch { why => why }
+            (e, elapsed_ms(start))
+        }
+        assert got == (Error.Refused, 0)
+    }
+}
+
+test "timers fire in simulated time" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Room, u64, RoomMsg, u64, Result<(u64, u64), Error>>(Config { workers: 3 }) { rooms =>
+            try {
+                rooms.tell(1, .Join { user: 1 })?
+                rooms.tell(1, .KickIn { ms: 30_000 })?
+                wait(29_900)
+                let before = count(rooms, 1)?
+                wait(200)
+                (before, count(rooms, 1)?)
+            }
+        }
+        assert got? == (1, 0)
+    }
+}
+
+test "closing a room drops its timers" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Room, u64, RoomMsg, u64, Result<u64, Error>>(Config { workers: 3 }) { rooms =>
+            try {
+                rooms.tell(1, .KickIn { ms: 100 })?
+                rooms.tell(1, .Close)?
+                rooms.tell(1, .Join { user: 1 })?
+                wait(200)
+                count(rooms, 1)?
+            }
+        }
+        assert got? == 1
+    }
+}
+
+test "an idle room is forgotten, a busy one isn't" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Room, u64, RoomMsg, u64, Result<(u64, u64), Error>>(Config { workers: 3, idle: std.time.millis(1000) }) { rooms =>
+            try {
+                rooms.tell(1, .Join { user: 1 })?
+                rooms.tell(2, .Join { user: 1 })?
+                rooms.tell(2, .KickIn { ms: 60_000 })?
+                wait(5_000)
+                (count(rooms, 1)?, count(rooms, 2)?)
+            }
+        }
+        assert got? == (0, 1)
+    }
+}
+
+test "messages pass between workers with tiny mailboxes" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Room, u64, RoomMsg, u64, Result<u64, Error>>(Config { workers: 3, mailbox: 1 }) { rooms =>
+            try rooms.ask(0, std.time.millis(60_000)) { move reply => RoomMsg.Pass { left: 200, reply } }
+        }
+        assert got? == 200
+    }
+}
+
+test "slow work leaves the room free, and cancelling it means cancelled" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Room, u64, RoomMsg, u64, Result<(u64, u64, u64, u64), Error>>(Config { workers: 3 }) { rooms =>
+            let out: Result<(u64, u64, u64, u64), Error> = .Err(.Full)
+            scope {
+                let helper = fork { rooms.work() { move ms => nap(ms) } }
+                out = try {
+                    let start = std.sys.Clock.now()
+                    rooms.tell(1, .Lookup { ms: 500 })?
+                    let during = count(rooms, 1)?
+                    let took = elapsed_ms(start)
+                    wait(600)
+                    let after = count(rooms, 1)?
+                    rooms.tell(1, .Lookup { ms: 500 })?
+                    wait(100)
+                    rooms.tell(1, .CancelLookup)?
+                    wait(600)
+                    (during, took, after, count(rooms, 1)?)
+                }
+                std.tasks.Task.cancel(move helper)
+            }
+            out
+        }
+        assert got? == (0, 0, 500, 500)
+    }
+}
+
+fn ask_quickly(rooms: System<u64, RoomMsg, u64>) -> Result<u64, Error> needs { std.sys.Clock } {
+    try rooms.ask(1, std.time.millis(5)) { move reply => RoomMsg.Count { reply } }
+}
+
+test "a full mailbox: tell says so, ask gives up on time" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        // No worker drains this mailbox.
+        let inboxes: Vec<std.sync.Channel<Envelope<u64, RoomMsg>>> = Vec.new_linear()
+        inboxes.push_linear(std.sync.Channel.new(1))
+        let jobs: std.sync.Channel<Assigned<u64>> = std.sync.Channel.new(1)
+        let late: Vec<std.sync.Channel<Envelope<u64, RoomMsg>>> = Vec.new_linear()
+        let rooms = System<u64, RoomMsg, u64> { inboxes: inboxes.view_linear(), late: late.view_linear(), jobs }
+        let start = std.sys.Clock.now()
+        assert ask_quickly(rooms) == .Err(.Expired)
+        assert elapsed_ms(start) == 5
+        let told = try rooms.tell(1, .Kick)
+        assert told is .Err(.Full)
+        assert ask_quickly(rooms) == .Err(.Full)
+        assert elapsed_ms(start) == 10
+        std.sync.Channel.release(move jobs)
+        Vec.drain_with(move late) { move ch => std.sync.Channel.close_drain(move ch) { move e => envelope_refuse(move e) } }
+        Vec.drain_with(move inboxes) { move ch => std.sync.Channel.close_drain(move ch) { move e => envelope_refuse(move e) } }
+    }
+}
+
+/// Holds the first player's question until a second one asks.
+linear struct Table { waiting: Option<Waiter> }
+linear struct Waiter { who: u64, reply: Reply<u64> }
+linear enum TableMsg { Play { who: u64, reply: Reply<u64> } }
+
+impl Message for TableMsg {
+    fn refuse(move m: TableMsg) { let .Play { who: _, reply } = move m; reply.refuse() }
+}
+
+impl Actor<str, TableMsg, NoWork> for Table {
+    fn create(key: str, first: TableMsg) -> Option<Table> { .Some(Table { waiting: .None }) }
+    fn handle(mut me: Table, mut ctx: Context<str, TableMsg, NoWork>, move msg: TableMsg) {
+        let .Play { who, reply } = move msg
+        let before = std.mem.replace(mut me.waiting, .None)
+        match move before {
+            .None => {
+                let was = std.mem.replace(mut me.waiting, .Some(Waiter { who, reply }))
+                match move was { .None => (), .Some(w) => waiter_refuse(move w) }
+            }
+            .Some(w) => {
+                let Waiter { who: other, reply: first } = move w
+                let _ = first.send(who)
+                let _ = reply.send(other)
+            }
+        }
+    }
+    fn close(move me: Table) {
+        let Table { waiting } = move me
+        match move waiting { .None => (), .Some(w) => waiter_refuse(move w) }
+    }
+}
+
+fn waiter_refuse(move w: Waiter) {
+    let Waiter { who: _, reply } = move w
+    reply.refuse()
+}
+
+fn play(tables: System<str, TableMsg, NoWork>, who: u64) -> u64 needs { std.sys.Clock } {
+    tables.ask("chess", std.time.millis(1000)) { move reply => TableMsg.Play { who, reply } } ?? 0
+}
+
+test "a table answers the first player when the second arrives" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Table, str, TableMsg, NoWork, (u64, u64)>(.{}) { tables =>
+            let pair: (u64, u64) = (0, 0)
+            scope {
+                let first = fork { play(tables, 1) }
+                let second = play(tables, 2)
+                pair = (std.tasks.Task.join_ok(move first), second)
+            }
+            pair
+        }
+        assert got == (2, 1)
+    }
+}

@@ -1,0 +1,30 @@
+/// The caller's side of a question.
+namespace atria
+
+/// A question's return address. It is `linear`: a handler that forgets to answer doesn't compile.
+pub linear struct Reply<R> { priv sink: Option<std.sync.Sink<R>> }
+
+/// A reply nobody is waiting for, for messages made in a test.
+pub fn Reply.detached<R: std.Portable>() -> Reply<R> { Reply { sink: .None } }
+
+/// Answers. Returns whether the answer was handed over; the caller may have stopped waiting.
+pub fn Reply.send<R: std.Portable>(move r: Reply<R>, move value: R) -> bool {
+    let Reply { sink } = move r
+    match move sink {
+        .Some(s) => {
+            let sent = s.try_send(move value).is_ok()
+            std.sync.Sink.release(move s)
+            sent
+        }
+        .None => false,
+    }
+}
+
+/// Declines to answer. The caller gets [[Error.Refused]] at once instead of waiting.
+pub fn Reply.refuse<R: std.Portable>(move r: Reply<R>) {
+    let Reply { sink } = move r
+    match move sink {
+        .Some(s) => std.sync.Sink.release(move s),
+        .None => (),
+    }
+}

@@ -1,0 +1,280 @@
+namespace atria
+
+// Bugs a review found, and promises its broken copies showed were untested.
+
+test "a worker that slept doesn't fire a new timer early" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Room, u64, RoomMsg, u64, Result<(u64, u64), Error>>(Config { workers: 1 }) { rooms =>
+            try {
+                rooms.tell(1, .Join { user: 1 })?
+                wait(2_700)
+                rooms.tell(1, .KickIn { ms: 400 })?
+                wait(350)
+                let early = count(rooms, 1)?
+                wait(100)
+                (early, count(rooms, 1)?)
+            }
+        }
+        assert got? == (1, 0)
+    }
+}
+
+/// Starts one job in a new worker's shard, and returns its name.
+fn first_job(mut s: Shard<u64, Room, RoomMsg, u64>) -> Pending {
+    let _ = shard_deliver(mut s, 0, 1, .Lookup { ms: 1 })
+    let job = queue_pop(mut s.ctx.jobs)
+    match move job { .Some(started) => started.pending, .None => Pending { worker: 99, index: 99, seq: 99 } }
+}
+
+test "jobs from different workers are never confused" {
+    let one: Shard<u64, Room, RoomMsg, u64> = shard_new(.{}, 0)
+    let two: Shard<u64, Room, RoomMsg, u64> = shard_new(.{}, 65_536)
+    let a = first_job(mut one)
+    let b = first_job(mut two)
+    let kept_apart = shard_wants(one, a) && shard_wants(two, b) && !shard_wants(one, b) && !shard_wants(two, a)
+    let _ = shard_close(move one)
+    let _ = shard_close(move two)
+    assert kept_apart
+}
+
+test "closing a room frees its timers and jobs at once" {
+    let s: Shard<u64, Room, RoomMsg, u64> = shard_new(.{}, 0)
+    for i in 0..100 {
+        let _ = shard_deliver(mut s, 0, i, .Lookup { ms: 1 })
+        let _ = shard_deliver(mut s, 0, i, .KickIn { ms: 60_000 })
+        let _ = shard_deliver(mut s, 0, i, .Close)
+    }
+    let left = s.ctx.waiting.len() - s.ctx.free.len()
+    let _ = shard_close(move s)
+    assert left == 0
+}
+
+test "actors that come and go leave nothing behind" {
+    let s: Shard<u64, Room, RoomMsg, u64> = shard_new(Config { idle: std.time.millis(60_000) }, 0)
+    // Something due sooner, so nothing else reaches the front.
+    let _ = shard_deliver(mut s, 0, 0, .KickIn { ms: 1000 })
+    for i in 1..1000 {
+        let _ = shard_deliver(mut s, 0, i, .KickIn { ms: 50_000 })
+        let _ = shard_deliver(mut s, 0, i, .Close)
+    }
+    let alarms = s.ctx.alarms.len()
+    let checks = s.idle.len()
+    let _ = shard_close(move s)
+    assert alarms < 100
+    assert checks < 100
+}
+
+test "a room that cancelled its only job can be forgotten" {
+    let s: Shard<u64, Room, RoomMsg, u64> = shard_new(Config { idle: std.time.millis(10) }, 0)
+    let _ = shard_deliver(mut s, 0, 1, .Lookup { ms: 1 })
+    let _ = shard_deliver(mut s, 0, 1, .CancelLookup)
+    let _ = shard_evict(mut s, 20_000_000)
+    assert shard_close(move s) == 0
+}
+
+test "a question that took too long to write never joins the line" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Room, u64, RoomMsg, u64, Result<u64, Error>>(Config { workers: 1 }) { rooms =>
+            try rooms.ask(1, std.time.millis(5)) { move reply =>
+                wait(20)
+                RoomMsg.Count { reply }
+            }
+        }
+        assert got == .Err(.Expired)
+    }
+}
+
+test "a finished job still counts when its helper is cancelled at a full mailbox" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let inboxes: Vec<std.sync.Channel<Envelope<u64, RoomMsg>>> = Vec.new_linear()
+        inboxes.push_linear(std.sync.Channel.new(1))
+        let late: Vec<std.sync.Channel<Envelope<u64, RoomMsg>>> = Vec.new_linear()
+        late.push_linear(std.sync.Channel.unbounded())
+        let jobs: std.sync.Channel<Assigned<u64>> = std.sync.Channel.new(4)
+        let rooms = System<u64, RoomMsg, u64> { inboxes: inboxes.view_linear(), late: late.view_linear(), jobs }
+        let s: Shard<u64, Room, RoomMsg, u64> = shard_new(.{}, 0)
+        let pending = first_job(mut s)
+        for _ in 0..4 { let _ = jobs.try_send(Assigned { worker: 0, pending, job: 1 }) }
+        let _ = try rooms.tell(2, .Kick)
+        scope {
+            let helper = fork { rooms.work() { move ms => nap(ms) } }
+            wait(10)
+            std.tasks.Task.cancel(move helper)
+        }
+        let result = late.view_linear()[0].try_recv()
+        match move result {
+            .Ok(e) => accept(mut s, 0, move e),
+            .Err(_) => (),
+        }
+        let still_waiting = shard_wants(s, pending)
+        let not_begun = jobs.len()
+        let _ = shard_close(move s)
+        std.sync.Channel.release(move jobs)
+        Vec.drain_with(move inboxes) { move ch => std.sync.Channel.close_drain(move ch) { move e => envelope_refuse(move e) } }
+        Vec.drain_with(move late) { move ch => std.sync.Channel.close_drain(move ch) { move e => envelope_refuse(move e) } }
+        assert !still_waiting
+        assert not_begun == 3
+    }
+}
+
+// No worker runs here, so the test can look in the mailbox itself.
+test "a caller cancelled in line is told the truth: its question never runs" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let inboxes: Vec<std.sync.Channel<Envelope<u64, RoomMsg>>> = Vec.new_linear()
+        inboxes.push_linear(std.sync.Channel.new(4))
+        let late: Vec<std.sync.Channel<Envelope<u64, RoomMsg>>> = Vec.new_linear()
+        late.push_linear(std.sync.Channel.unbounded())
+        let jobs: std.sync.Channel<Assigned<u64>> = std.sync.Channel.new(1)
+        let rooms = System<u64, RoomMsg, u64> { inboxes: inboxes.view_linear(), late: late.view_linear(), jobs }
+        scope {
+            let asker = fork { ask_quickly(rooms) }
+            wait(1)
+            std.tasks.Task.cancel(move asker)
+        }
+        let shard: Shard<u64, Room, RoomMsg, u64> = shard_new(.{}, 0)
+        let queued = inboxes.view_linear()[0].try_recv()
+        match move queued {
+            .Ok(e) => accept(mut shard, 0, move e),
+            .Err(_) => (),
+        }
+        // An actor exists only if a handler was about to run.
+        assert shard_close(move shard) == 0
+        std.sync.Channel.release(move jobs)
+        Vec.drain_with(move inboxes) { move ch => std.sync.Channel.close_drain(move ch) { move e => envelope_refuse(move e) } }
+        Vec.drain_with(move late) { move ch => std.sync.Channel.close_drain(move ch) { move e => envelope_refuse(move e) } }
+    }
+}
+
+/// The key a message was for.
+fn sent_to(move e: Envelope<u64, RoomMsg>) -> u64 {
+    let to: u64 = 99
+    if e is .Tell { key, msg: _ } { to = key }
+    envelope_refuse(move e)
+    to
+}
+
+test "messages held back by a full mailbox leave in order" {
+    let inbox: std.sync.Channel<Envelope<u64, RoomMsg>> = std.sync.Channel.new(1)
+    let q: Queue<Envelope<u64, RoomMsg>> = queue_new()
+    for key in 0..4 { queue_push(mut q, Envelope.Tell { key, msg: RoomMsg.Kick }) }
+    let held: u64 = 4
+    let seen: Vec<u64> = []
+    for _ in 0..4 {
+        unstick(mut held, inbox, mut q)
+        let got = inbox.try_recv()
+        let .Ok(e) = move got else { continue }
+        seen.push(sent_to(move e))
+    }
+    assert seen == [0, 1, 2, 3]
+    assert held == 0
+    let (older, newer) = queue_into_parts(move q)
+    Vec.drain_with(move older) { move e => envelope_refuse(move e) }
+    Vec.drain_with(move newer) { move e => envelope_refuse(move e) }
+    std.sync.Channel.close_drain(move inbox) { move e => envelope_refuse(move e) }
+}
+
+// Two actors' timers due at the same moment: either may go first.
+
+@derive(Copy)
+enum BellMsg { Set, Ring, Heard }
+
+impl Message for BellMsg { fn refuse(move m: BellMsg) {} }
+
+@derive(Copy)
+struct Bell { key: u64, heard: u64, rang: bool }
+
+impl Actor<u64, BellMsg, NoWork> for Bell {
+    fn create(key: u64, first: BellMsg) -> Option<Bell> { .Some(Bell { key, heard: 0, rang: false }) }
+    fn handle(mut me: Bell, mut ctx: Context<u64, BellMsg, NoWork>, move msg: BellMsg) {
+        match move msg {
+            .Set => { let _ = ctx.after(std.time.millis(10), .Ring) },
+            .Ring => {
+                me.rang = true
+                ctx.tell(3 - me.key, .Heard) ?? ()
+            }
+            .Heard => if !me.rang { me.heard += 1 },
+        }
+    }
+    fn close(move me: Bell) {}
+}
+
+/// One client sets both bells, always in the same order.
+fn set_bells(client: u64, step: u64) -> Option<Event<u64, BellMsg>> {
+    if step > 1 { return .None }
+    .Some(Event.new(step + 1, BellMsg.Set, "bell ${step + 1} is set"))
+}
+
+test "explore lets either of two timers due together fire first" {
+    // Bell 1 was set first, but it can still hear bell 2 before it rings.
+    let one = explore<Bell, u64, BellMsg, NoWork>(.{}, 1, set_bells, { move _n => BellMsg.Heard }) { k, b => k != 1 || b.heard == 0 }
+    let two = explore<Bell, u64, BellMsg, NoWork>(.{}, 1, set_bells, { move _n => BellMsg.Heard }) { k, b => k != 2 || b.heard == 0 }
+    assert one.story.is_some()
+    assert two.story.is_some()
+}
+
+// The time a handler sees never goes back.
+
+linear enum TimeMsg { Look { reply: Reply<bool> }, Again { seen: u64, reply: Reply<bool> } }
+
+impl Message for TimeMsg {
+    fn refuse(move m: TimeMsg) {
+        match move m { .Look { reply } => reply.refuse(), .Again { seen: _, reply } => reply.refuse() }
+    }
+}
+
+@derive(Copy)
+struct Watch { key: u64 }
+
+impl Actor<u64, TimeMsg, NoWork> for Watch {
+    fn create(key: u64, first: TimeMsg) -> Option<Watch> { .Some(Watch { key }) }
+    fn handle(mut me: Watch, mut ctx: Context<u64, TimeMsg, NoWork>, move msg: TimeMsg) {
+        match move msg {
+            .Look { reply } => ctx.tell(me.key, .Again { seen: ctx.now(), reply }) ?? (),
+            .Again { seen, reply } => { let _ = reply.send(ctx.now() >= seen) },
+        }
+    }
+    fn close(move me: Watch) {}
+}
+
+test "a message an actor sends itself isn't handled in the past" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Watch, u64, TimeMsg, NoWork, Result<bool, Error>>(Config { workers: 1 }) { all =>
+            wait(700)
+            try all.ask(1, std.time.millis(100)) { move reply => TimeMsg.Look { reply } }
+        }
+        assert got == .Ok(true)
+    }
+}
+
+// Finding the worker counts toward the deadline too.
+
+@derive(Copy, Eq)
+struct SlowKey { n: u64 }
+
+/// Stands in for a key that takes 10 ms to hash.
+impl std.Hash for SlowKey {
+    fn hash(v: SlowKey) -> u64 {
+        let ch = std.sync.Channel.new<u64>(1)
+        let _ = ch.recv_timeout(10_000_000)
+        std.sync.Channel.release(move ch)
+        v.n
+    }
+}
+
+@derive(Copy)
+struct Deaf { n: u64 }
+
+impl Actor<SlowKey, RoomMsg, NoWork> for Deaf {
+    fn create(key: SlowKey, first: RoomMsg) -> Option<Deaf> { .Some(Deaf { n: key.n }) }
+    fn handle(mut me: Deaf, mut ctx: Context<SlowKey, RoomMsg, NoWork>, move msg: RoomMsg) { Message.refuse(move msg) }
+    fn close(move me: Deaf) {}
+}
+
+test "a deadline includes finding the worker" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Deaf, SlowKey, RoomMsg, NoWork, Result<u64, Error>>(Config { workers: 1 }) { rooms =>
+            try rooms.ask(SlowKey { n: 1 }, std.time.millis(5)) { move reply => RoomMsg.Count { reply } }
+        }
+        assert got == .Err(.Expired)
+    }
+}

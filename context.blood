@@ -1,0 +1,168 @@
+/// What a handler can do besides change its own state.
+namespace atria
+
+/// A timer or job an actor is waiting for. Pass it to [[Context.cancel]]. It means nothing outside
+/// the [[run]] it came from.
+@derive(Copy, Eq, Show)
+pub struct Pending { priv worker: u64, priv index: u64, priv seq: u64 }
+
+/// A message one actor sent another, on its way out.
+priv linear struct Outgoing<K, M> { from: Owner, key: K, msg: M }
+
+/// Slow work on its way to a job worker.
+priv struct Started<J> { pending: Pending, job: J }
+
+/// Which actor something belongs to. `life` is never reused, so a new actor in the same slot, or
+/// with the same key, doesn't match.
+@derive(Copy, Eq)
+priv struct Owner { slot: u64, life: u64 }
+
+/// A timer or job. A timer holds its message.
+priv linear struct Waiting<M> { seq: u64, owner: Owner, at: u64, timer: Option<M> }
+
+@derive(Copy, Eq)
+priv struct Alarm { at: u64, pending: Pending }
+
+/// Soonest first, then oldest first: `std.BinaryHeap` pops the greatest.
+impl std.Ord for Alarm {
+    fn cmp(a: Alarm, b: Alarm) -> Ordering {
+        if a.at != b.at { b.at.cmp(a.at) } else { b.pending.seq.cmp(a.pending.seq) }
+    }
+    fn unordered(v: Alarm) -> bool { false }
+}
+
+/// Everything a handler may ask for. Nothing here waits: requests are queued and carried out after
+/// the handler returns.
+pub linear struct Context<K, M, J> {
+    priv worker: u64,
+    priv now: u64,
+    priv owner: Owner,
+    priv stopping: bool,
+    /// The timers and jobs of the actor being handled.
+    priv mine: Vec<Pending>,
+    priv limit: u64,
+    /// Messages that left `out` but are still waiting for room in another worker's mailbox.
+    priv held: u64,
+    priv next_seq: u64,
+    priv out: Queue<Outgoing<K, M>>,
+    priv jobs: Queue<Started<J>>,
+    priv waiting: Vec<Option<Waiting<M>>>,
+    priv free: Vec<u64>,
+    priv alarms: std.BinaryHeap<Alarm>,
+}
+
+priv fn context_new<K, M: ?Discard + std.Storable, J>(limit: u64, worker: u64) -> Context<K, M, J> {
+    Context {
+        worker, now: 0, owner: Owner { slot: 0, life: 0 }, stopping: false, mine: [], limit, held: 0, next_seq: 0,
+        out: queue_new(), jobs: queue_new(), waiting: Vec.new_linear(), free: [],
+        alarms: std.BinaryHeap.new(),
+    }
+}
+
+/// The time this message is being handled, in nanoseconds from an arbitrary fixed point.
+pub fn Context.now<K, M: ?Discard + std.Storable, J>(ctx: Context<K, M, J>) -> u64 { ctx.now }
+
+/// Sends `msg` to the actor at `key`, which may be this one. Messages from one actor to another
+/// arrive in the order they were sent. A message past the limit is refused.
+pub fn Context.tell<K, M: ?Discard + std.Storable + Message, J>(mut ctx: Context<K, M, J>, move key: K, move msg: M) fails { Overloaded } {
+    if queue_len(ctx.out) + ctx.held >= ctx.limit {
+        Message.refuse(move msg)
+        fail Overloaded { limit: ctx.limit }
+    }
+    queue_push(mut ctx.out, Outgoing { from: ctx.owner, key, msg })
+}
+
+/// Sends `msg` to this actor after `delay`, unless it is cancelled or the actor stops first.
+pub fn Context.after<K, M: ?Discard + std.Storable + Message, J>(mut ctx: Context<K, M, J>, delay: std.time.Duration, move msg: M) -> Pending {
+    let at = ctx.now + std.num.max(delay.ns, 0).to_u64()
+    let pending = context_wait(mut ctx, at, .Some(move msg))
+    if ctx.alarms.len() > 2 * (ctx.waiting.len() - ctx.free.len()) + SPARE { alarms_sweep(mut ctx) }
+    ctx.alarms.push(Alarm { at, pending })
+    pending
+}
+
+/// Runs `job` on a job worker, so this actor and its neighbours keep going. The result comes back as
+/// a message. It is refused instead if the job was cancelled or this actor has stopped, even if a new
+/// actor has the same key by then.
+pub fn Context.start<K, M: ?Discard + std.Storable + Message, J>(mut ctx: Context<K, M, J>, move job: J) -> Pending fails { Overloaded } {
+    if queue_len(ctx.jobs) >= ctx.limit { fail Overloaded { limit: ctx.limit } }
+    let pending = context_wait(mut ctx, 0, .None)
+    queue_push(mut ctx.jobs, Started { pending, job })
+    pending
+}
+
+/// Cancels a timer or job. After this its message is never delivered, even if the job already
+/// finished. Returns `false` if it was delivered, cancelled or belongs to another actor.
+pub fn Context.cancel<K, M: ?Discard + std.Storable + Message, J>(mut ctx: Context<K, M, J>, pending: Pending) -> bool {
+    if context_owner(ctx, pending) != .Some(ctx.owner) { return false }
+    let taken = context_take(mut ctx, pending)
+    let .Some(w) = move taken else { return false }
+    waiting_refuse(move w)
+    pending_remove(mut ctx.mine, pending)
+    true
+}
+
+/// Forgets this actor once the handler returns, along with its timers and jobs. The next message to
+/// its key makes a new one.
+pub fn Context.stop<K, M: ?Discard + std.Storable, J>(mut ctx: Context<K, M, J>) { ctx.stopping = true }
+
+priv fn context_wait<K, M: ?Discard + std.Storable + Message, J>(mut ctx: Context<K, M, J>, at: u64, move timer: Option<M>) -> Pending {
+    let seq = ctx.next_seq
+    ctx.next_seq += 1
+    let entry = Option.Some(Waiting { seq, owner: ctx.owner, at, timer })
+    let index = ctx.free.pop() ?? ctx.waiting.len()
+    if index == ctx.waiting.len() {
+        ctx.waiting.push_linear(move entry)
+    } else {
+        // A free slot is always `.None`.
+        let was = std.mem.replace(mut ctx.waiting[index], move entry)
+        match move was { .Some(w) => waiting_refuse(move w), .None => () }
+    }
+    let pending = Pending { worker: ctx.worker, index, seq }
+    ctx.mine.push(pending)
+    pending
+}
+
+/// Whose timer or job `pending` is, if it is still waiting.
+priv fn context_owner<K, M: ?Discard + std.Storable, J>(ctx: Context<K, M, J>, pending: Pending) -> Option<Owner> {
+    if pending.worker != ctx.worker || pending.index >= ctx.waiting.len() { return .None }
+    match ctx.waiting.view_linear()[pending.index] {
+        .Some(w) => if w.seq == pending.seq { .Some(w.owner) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn context_take<K, M: ?Discard + std.Storable, J>(mut ctx: Context<K, M, J>, pending: Pending) -> Option<Waiting<M>> {
+    if context_owner(ctx, pending).is_none() { return .None }
+    ctx.free.push(pending.index)
+    std.mem.replace(mut ctx.waiting[pending.index], .None)
+}
+
+priv fn waiting_refuse<M: ?Discard + std.Storable + Message>(move w: Waiting<M>) {
+    let Waiting { seq: _, owner: _, at: _, timer } = move w
+    match move timer { .Some(m) => Message.refuse(move m), .None => () }
+}
+
+priv fn pending_remove(mut all: Vec<Pending>, pending: Pending) {
+    for i in 0..all.len() {
+        if all[i] == pending {
+            let _ = all.try_remove(i)
+            return
+        }
+    }
+}
+
+/// Spent alarms to put up with before sweeping them out.
+priv const SPARE: u64 = 64
+
+/// Drops the alarms of timers that were cancelled or whose actor stopped. They would go anyway once
+/// due, but that may be a long way off.
+priv fn alarms_sweep<K, M: ?Discard + std.Storable, J>(mut ctx: Context<K, M, J>) {
+    let live: std.BinaryHeap<Alarm> = std.BinaryHeap.new()
+    loop {
+        let next = ctx.alarms.pop()
+        let .Some(alarm) = next else { break }
+        if context_owner(ctx, alarm.pending).is_some() { live.push(alarm) }
+    }
+    ctx.alarms = move live
+}

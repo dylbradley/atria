@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Lets Blood build with `zig cc` on a machine without Clang: BLOOD_CC=tools/blood-cc blood build ...
+# Drops the flags zig's linker refuses. Set ZIG if `zig` isn't on PATH.
+set -euo pipefail
+args=()
+skip_z=0
+for a in "$@"; do
+  if [ "$skip_z" = 1 ]; then
+    skip_z=0
+    [ "$a" = pack-relative-relocs ] || args+=(-z "$a")
+    continue
+  fi
+  case "$a" in
+    --target=*|--) ;;
+    -march=armv8.2-a*) args+=(-mcpu=neoverse_n1) ;;
+    -z) skip_z=1 ;;
+    -Wl,*)
+      a=$(printf %s "$a" | sed -E 's/,--(push|pop)-state//g; s/,-z,pack-relative-relocs//g')
+      [ "$a" = -Wl ] || args+=("$a")
+      ;;
+    *) args+=("$a") ;;
+  esac
+done
+exec "${ZIG:-zig}" cc "${args[@]}"
