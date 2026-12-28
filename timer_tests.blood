@@ -437,6 +437,136 @@ test "explore lets a timer go between two messages that waited for one save, and
     assert whole.is_proved()
 }
 
+/// `Prepare` asks for a second save while the first is under way. Writing that one takes 10 ms, and a timer comes
+/// due meanwhile.
+@derive(Copy)
+enum DraftMsg { Start, Prepare, A, B, T, C, X }
+
+impl Message for DraftMsg { fn refuse(move m: DraftMsg) {} }
+
+struct Draft { log: str }
+
+impl Actor<u64, DraftMsg, NoWork> for Draft {
+    fn create(key: u64, first: DraftMsg) -> Option<Draft> { .Some(Draft { log: "" }) }
+    fn handle(mut me: Draft, mut ctx: Context<u64, DraftMsg, NoWork>, move msg: DraftMsg) {
+        match move msg {
+            .Start => ctx.save_then(.A),
+            .Prepare => {
+                me.log.push("S")
+                ctx.save_then(.B)
+                let _ = ctx.after(std.time.millis(15), .T)
+            }
+            .T => {
+                me.log.push("T")
+                ctx.save_then(.C)
+            }
+            .A => me.log.push("A"),
+            .B => {
+                me.log.push("B")
+                ctx.tell(1, .X) ?? ()
+            }
+            .C => me.log.push("C"),
+            .X => me.log.push("X"),
+        }
+    }
+    fn close(move me: Draft) {}
+    fn save(me: Draft) -> Option<str> {
+        if me.log == "S" { busy_ms(10) }
+        .Some(me.log.clone())
+    }
+}
+
+fn draft(step: u64) -> Option<Event<u64, DraftMsg>> {
+    match step {
+        0 => .Some(Event.tell(1, "start", DraftMsg.Start)),
+        1 => .Some(Event.tell(1, "prepare", DraftMsg.Prepare)),
+        _ => .None,
+    }
+}
+
+fn save_draft(rig: Rig) needs { std.tasks.Tasks, std.sys.Clock } {
+    provide { Rigged(rig) } {
+        run_saved<Draft, u64, DraftMsg, NoWork, ()>(Config { workers: 1 }, { team => no_helpers(team) }) { all =>
+            assert (try all.tell(1, .Start)).is_ok()
+            assert (try all.tell(1, .Prepare)).is_ok()
+            wait(100)
+        }
+    }
+}
+
+test "explore knows that a timer can come due while the next save is prepared" (seed: u64) {
+    let rig = rig_new(5, 0)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { save_draft(rig) }
+    let kept = rig_kept(rig, "1")
+    rig_release(move rig)
+    assert kept == .Some("STABXC")
+    let r = explore<Draft, u64, DraftMsg, NoWork>(Limits { saved: true }, 1, { _, n => draft(n) }, no_work) { s => s.all { _, a => a.log != "STABXC" } }
+    assert r.to_str().contains("breaks after")
+}
+
+/// Two messages wait for one save. The first asks for another save and tells actor 2.
+@derive(Copy)
+enum PairMsg { Start, First, Second, News }
+
+impl Message for PairMsg { fn refuse(move m: PairMsg) {} }
+
+@derive(Copy)
+struct Pair { x: u64 }
+
+impl Actor<u64, PairMsg, NoWork> for Pair {
+    fn create(key: u64, first: PairMsg) -> Option<Pair> { .Some(Pair { x: 1 }) }
+    fn handle(mut me: Pair, mut ctx: Context<u64, PairMsg, NoWork>, move msg: PairMsg) {
+        match move msg {
+            .Start => {
+                ctx.save_then(.First)
+                ctx.save_then(.Second)
+            }
+            .First => {
+                me.x = 2
+                ctx.save()
+                ctx.tell(2, .News) ?? ()
+            }
+            .Second => me.x = 3,
+            .News => me.x = 9,
+        }
+    }
+    fn close(move me: Pair) {}
+    fn save(me: Pair) -> Option<str> { .Some("${me.x}") }
+    fn load(key: u64, saved: str) -> Option<Pair> { .Some(Pair { x: 100 + ((try std.num.parse_u64(saved)).ok() ?? 0) }) }
+}
+
+fn pair(client: u64, step: u64) -> Option<Event<u64, PairMsg>> {
+    if client == 0 && step == 0 { .Some(Event.tell(1, "start", PairMsg.Start)) } else { .None }
+}
+
+test "in explore, nothing leaves an actor before it has heard all it was promised" {
+    // Actor 2 has the news, so actor 1 has heard both.
+    let r = explore<Pair, u64, PairMsg, NoWork>(Limits { saved: true }, 1, pair, no_work) { s =>
+        s.count { _, a => a.x == 9 } == 0 || s.count { _, a => a.x == 2 } == 0
+    }
+    assert r.is_proved()
+    // But it does get there.
+    let sent = explore<Pair, u64, PairMsg, NoWork>(Limits { saved: true }, 1, pair, no_work) { s => s.count { _, a => a.x == 9 } == 0 }
+    assert sent.to_str().contains("breaks after")
+}
+
+/// After a crash, the second start brings back what was saved.
+fn ghost(client: u64, step: u64) -> Option<Event<u64, PairMsg>> {
+    match step {
+        0 => .Some(Event.tell(1, "start", PairMsg.Start)),
+        1 => .Some(Event.tell(1, "start again", PairMsg.Start)),
+        _ => .None,
+    }
+}
+
+test "a crash can't keep a save that hasn't left the actor's worker" {
+    let limits = Limits { saved: true, crash: true, steps: 5 }
+    let r = explore<Pair, u64, PairMsg, NoWork>(limits, 1, ghost, no_work) { s => s.count { _, a => a.x == 102 } == 0 }
+    // Coming back with 2 takes a step more, as it has to hear the second message before the save leaves.
+    assert !r.to_str().contains("breaks after 4 steps")
+    assert r.to_str().contains("breaks after 5 steps")
+}
+
 /// Its key takes 10 ms to look up.
 linear enum FuseMsg { Light, Stop { reply: Reply<bool> }, Bang }
 

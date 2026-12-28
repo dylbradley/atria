@@ -279,7 +279,8 @@ breaks after 4 steps:
   code worries you, put it in a program of its own and have a helper talk to it. If you use `run_saved`,
   what was saved is still there when you start again.
 - **A slow handler blocks its neighbours**, the other actors on the same worker. Their messages wait, and so do
-  their timers. But once a timer is due, its actor hears nothing else first.
+  their timers. But once a timer is due, its actor hears nothing else first. Only an actor whose
+  timers hardly rest hears a message in between, so that it hears any at all.
 - **An `ask` [holds a thread](https://github.com/anomalyco/blood/issues/1881) until it's answered.** On most
   machines about 250 can wait at once. In a small container it can be far fewer. `atria.Questions` lets one
   thread wait for as many answers as you like, and ten thousand is in the tests. But then that one thread
@@ -293,9 +294,9 @@ breaks after 4 steps:
   own workspace.
 - **`explore` checks your handlers only**, and only what your script does. Full mailboxes and outboxes are
   outside it. Handlers take no time in there and timers are never late, so if two timers are set by different
-  messages, it only tries the orders that your pauses allow. A busy program can do it the other way round. Its clock moves when a timer fires, when you add a pause, or
-  when a caller gives up just as one of those is due. So a bug that needs an hour needs an hour's pause. The
-  number of orders grows fast. Keep the stories short.
+  messages, it only tries the orders that your pauses allow. A busy program can do it the other way round. Its
+  clock moves when a timer fires, when you add a pause, or when a caller gives up just as one of those is due.
+  So a bug that needs an hour needs an hour's pause. The number of orders grows fast. Keep the stories short.
 
 ## About that heart
 

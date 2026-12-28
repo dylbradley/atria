@@ -62,7 +62,9 @@ test "a door beeps after half a minute, and not before" (seed: u64) {
 so that the test can't pass without checking anything.
 
 **A timer that is due goes first.** However busy the worker is, an actor hears nothing else while a timer of its
-own is overdue. So let the timer end things, and don't check the clock as well.
+own is overdue. So let the timer end things, and don't check the clock as well. "Overdue" goes by `ctx.now()`. If an
+actor's timers keep coming due while others fire, that clock stands still after a few, so that its messages get a
+turn. Such an actor can hear a message a little after a timer's real time.
 
 ## Try every order
 
@@ -111,7 +113,8 @@ that by hand: put the value in a string, as above.
   sooner is still under way.
 - **Handlers take no time in `explore`, and timers are never late.** In a running system they can be. So if two timers
   are set by different messages and it matters which fires first, `is_proved()` covers only the order your pauses
-  give. Write a second story with the pauses the other way round.
+  give. Write a second story with the pauses the other way round. If a timer sets one of them, no pause can make it
+  late: write handlers for which the order doesn't matter, or test a slow one in a running system.
 - The number of orders grows fast. Three clients with two or three events each is plenty. `atria.Limits { steps: 16 }`
   allows longer stories than the usual 12.
 - An actor that uses `ctx.save_then` needs `atria.Limits { saved: true }`. Add `crash: true` to pull the plug.
