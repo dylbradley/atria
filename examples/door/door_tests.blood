@@ -1,0 +1,55 @@
+namespace door
+
+fn look(doors: atria.System<str, Msg, atria.NoWork>, key: str) -> Door needs { std.sys.Clock } fails { atria.Error } {
+    doors.ask(key.clone(), std.time.millis(100)) { move reply => Msg.Look { reply } }?
+}
+
+fn wait(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+test "a door beeps after half a minute, and not before" (seed: u64) {
+    let seen = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        atria.run<Hinge, str, Msg, Result<(Door, Door), atria.Error>>(.{}) { doors =>
+            try {
+                doors.tell("O-", .Open)?
+                wait(29_000)
+                let before = look(doors, "O-")?
+                wait(2_000)
+                (before, look(doors, "O-")?)
+            }
+        }
+    }
+    assert seen? == (Door.Open, Door.Beeping)
+}
+
+test "a door nobody ever opened can't be looked at" (seed: u64) {
+    let seen = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        atria.run<Hinge, str, Msg, Result<Door, atria.Error>>(.{}) { doors => try look(doors, "AB+") }
+    }
+    assert seen == .Err(.Unavailable)
+}
+
+/// Ana opens the door, waits and looks. Ben shuts it, at any point.
+fn story(client: u64, step: u64) -> Option<atria.Event<str, Msg>> {
+    match (client, step) {
+        (0, 0) => .Some(atria.Event.tell("O-", "Ana opens the door", Msg.Open)),
+        (0, 1) => .Some(atria.Event.pause(std.time.millis(31_000))),
+        (0, 2) => .Some(atria.Event.ask("O-", "Ana looks") { move reply => Msg.Look { reply } }),
+        (1, 0) => .Some(atria.Event.tell("O-", "Ben shuts it", Msg.Shut)),
+        _ => .None,
+    }
+}
+
+test "after half a minute a door is shut or it beeps" {
+    let report = atria.explore<Hinge, str, Msg, atria.NoWork>(.{}, 2, story, atria.no_work) { now =>
+        // What Ana hears in her step 2 is text, so compare it with the text of what you mean.
+        now.heard(0, 2) != .Some("${Door.Open}")
+    }
+    assert report.is_proved()
+}
+
+test "the story of a door that beeps" {
+    let report = atria.explore<Hinge, str, Msg, atria.NoWork>(.{}, 2, story, atria.no_work) { now =>
+        now.heard(0, 2) != .Some("${Door.Beeping}")
+    }
+    assert report.to_str() == "breaks after 4 steps:\n  1. Ana opens the door\n  2. a timer fires, 30000 ms in\n  3. time passes, to 31000 ms\n  4. Ana looks -> Door.Beeping"
+}

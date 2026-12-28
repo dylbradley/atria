@@ -1,0 +1,51 @@
+/// A blood bank with one fridge per blood type. Every fridge is an actor.
+namespace bank
+
+pub linear enum FridgeMsg {
+    Donate { pints: u64 },
+    Take { pints: u64, reply: atria.Reply<bool> },
+}
+
+impl atria.Message for FridgeMsg {
+    // Called when no fridge will handle the message. Whoever asked still hears back.
+    fn refuse(move m: FridgeMsg) {
+        match move m {
+            .Take { pints: _, reply } => reply.refuse(),
+            .Donate { pints: _ } => (),
+        }
+    }
+}
+
+pub struct Fridge { pints: u64 }
+
+impl atria.Actor<str, FridgeMsg, atria.NoWork> for Fridge {
+    fn create(key: str, first: FridgeMsg) -> Option<Fridge> { .Some(Fridge { pints: 0 }) }
+
+    fn handle(mut me: Fridge, mut ctx: atria.Context<str, FridgeMsg, atria.NoWork>, move msg: FridgeMsg) {
+        match move msg {
+            .Donate { pints } => me.pints += pints,
+            .Take { pints, reply } => {
+                if me.pints < pints { let _ = reply.send(false) }
+                // `send` says whether anyone was still there to hear it.
+                else if reply.send(true) { me.pints -= pints }
+            }
+        }
+    }
+
+    fn close(move me: Fridge) {}
+}
+
+pub fn main() needs { std.sys.Stdio } {
+    let served = provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        atria.run<Fridge, str, FridgeMsg, Result<bool, atria.Error>>(.{}) { bank =>
+            try {
+                bank.tell("O-", .Donate { pints: 3 })?
+                bank.ask("O-", std.time.millis(100)) { move reply => FridgeMsg.Take { pints: 2, reply } }?
+            }
+        }
+    }
+    match served {
+        .Ok(yes) => std.sys.Stdio.eprintln(if yes { "two pints of O-, coming up" } else { "we're out of O-" }),
+        .Err(e) => std.sys.Stdio.eprintln("no answer: $e"),
+    }
+}

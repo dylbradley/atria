@@ -1,0 +1,131 @@
+/// Every blood vessel is an actor: it reaches toward the flesh it has to feed, splits that in two,
+/// and tells two smaller vessels to carry on.
+namespace art
+
+@derive(Copy, Show)
+pub struct Point { x: f64, y: f64 }
+
+/// One vessel, as a curve. `feeds` is how many points of flesh depend on it.
+@derive(Copy, Show)
+pub struct Vessel { key: u64, from: Point, bend: Point, to: Point, feeds: u64 }
+
+pub linear enum HeartMsg {
+    /// To a vessel: start at `from`, already heading for `bend`, and feed `flesh`.
+    Grow { from: Point, bend: Point, flesh: Vec<Point> },
+    /// To the heart: a vessel has grown, and `more` are on their way.
+    Grown { vessel: Vessel, more: u64 },
+    /// To the heart: hand over everything once the last vessel has grown.
+    Finish { reply: atria.Reply<Vec<Vessel>> },
+}
+
+impl atria.Message for HeartMsg {
+    fn refuse(move m: HeartMsg) {
+        match move m {
+            .Finish { reply } => reply.refuse(),
+            .Grow { from: _, bend: _, flesh: _ } => (),
+            .Grown { vessel: _, more: _ } => (),
+        }
+    }
+}
+
+/// The actor that collects vessels.
+pub const HEART: u64 = 0
+
+/// Trunks: two for the heart, then one per letter. Trunk `t` is vessel `8 + t`, and vessel `n`
+/// splits into `2n` and `2n + 1`.
+pub const TRUNKS: u64 = 7
+
+/// Which trunk a vessel hangs from.
+pub fn trunk_of(key: u64) -> u64 {
+    let k = key
+    while k > 15 { k = k / 2 }
+    k - 8
+}
+
+pub linear struct Tissue { key: u64, vessels: Vec<Vessel>, growing: u64, asked: Option<atria.Reply<Vec<Vessel>>> }
+
+impl atria.Actor<u64, HeartMsg, atria.NoWork> for Tissue {
+    fn create(key: u64, first: HeartMsg) -> Option<Tissue> { .Some(Tissue { key, vessels: [], growing: TRUNKS, asked: .None }) }
+
+    fn handle(mut me: Tissue, mut ctx: atria.Context<u64, HeartMsg, atria.NoWork>, move msg: HeartMsg) {
+        match move msg {
+            .Grow { from, bend, flesh } => {
+                grow(mut ctx, me.key, from, bend, move flesh)
+                ctx.stop()
+            }
+            .Grown { vessel, more } => {
+                me.vessels.push(vessel)
+                me.growing = me.growing + more - 1
+                answer(mut me)
+            }
+            .Finish { reply } => {
+                let before = std.mem.replace(mut me.asked, .Some(move reply))
+                match move before { .Some(r) => r.refuse(), .None => () }
+                answer(mut me)
+            }
+        }
+    }
+
+    fn close(move me: Tissue) {
+        let Tissue { key: _, vessels: _, growing: _, asked } = move me
+        match move asked { .Some(r) => r.refuse(), .None => () }
+    }
+}
+
+/// Answers whoever asked, once nothing is still growing.
+fn answer(mut me: Tissue) {
+    if me.growing > 0 { return }
+    let asked = std.mem.replace(mut me.asked, .None)
+    match move asked { .Some(r) => { let _ = r.send(me.vessels.clone()) }, .None => () }
+}
+
+fn grow(mut ctx: atria.Context<u64, HeartMsg, atria.NoWork>, me: u64, from: Point, bend: Point, move flesh: Vec<Point>) {
+    let n = flesh.len()
+    let middle = center(flesh)
+    let to = if n == 1 { middle } else { between(from, middle, 0.62) }
+    // Leave in the direction the parent was going, so the join is smooth.
+    let reach = distance(from, to) * 0.45
+    let heading = distance(from, bend)
+    let turn = if heading < 0.000001 { from } else { between(from, bend, reach / heading) }
+    let vessel = Vessel { key: me, from, bend: turn, to, feeds: n }
+    if n == 1 {
+        ctx.tell(HEART, .Grown { vessel, more: 0 }) ?? ()
+        return
+    }
+    ctx.tell(HEART, .Grown { vessel, more: 2 }) ?? ()
+    let (one, other) = split(move flesh, middle)
+    let ahead = between(turn, to, 2.0)
+    ctx.tell(me * 2, .Grow { from: to, bend: ahead, flesh: one }) ?? ()
+    ctx.tell(me * 2 + 1, .Grow { from: to, bend: ahead, flesh: other }) ?? ()
+}
+
+/// Cuts a patch of flesh in half across its longest side.
+fn split(move flesh: Vec<Point>, middle: Point) -> (Vec<Point>, Vec<Point>) {
+    let xx = 0.0
+    let xy = 0.0
+    let yy = 0.0
+    for p in flesh {
+        xx += (p.x - middle.x) * (p.x - middle.x)
+        xy += (p.x - middle.x) * (p.y - middle.y)
+        yy += (p.y - middle.y) * (p.y - middle.y)
+    }
+    let half = (xx - yy) / 2.0
+    let long = (xx + yy) / 2.0 + std.f64.sqrt(half * half + xy * xy)
+    let along = if xy * xy < 0.0000000001 {
+        if xx >= yy { Point { x: 1.0, y: 0.0 } } else { Point { x: 0.0, y: 1.0 } }
+    } else { Point { x: xy, y: long - xx } }
+    flesh.sort_by() { a, b => (a.x * along.x + a.y * along.y).cmp(b.x * along.x + b.y * along.y) }
+    let cut = flesh.len() / 2
+    (flesh.slice(0, cut), flesh.slice(cut, flesh.len()))
+}
+
+pub fn center(points: Vec<Point>) -> Point {
+    let sum = Point { x: 0.0, y: 0.0 }
+    for p in points { sum = Point { x: sum.x + p.x, y: sum.y + p.y } }
+    let n = points.len().to_f64()
+    Point { x: sum.x / n, y: sum.y / n }
+}
+
+pub fn between(a: Point, b: Point, t: f64) -> Point { Point { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t } }
+
+pub fn distance(a: Point, b: Point) -> f64 { std.f64.sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)) }

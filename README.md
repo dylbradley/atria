@@ -84,6 +84,9 @@ blood pkg add https://github.com/dylbradley/atria --tag v0.3.0 --caps Clock --ca
 Blood packages have to ask for what they touch. atria wants the clock, for deadlines and timers, and the
 scheduler, for its workers. That's all it gets.
 
+The [examples](examples) come with it. So does [a page for AI agents](AGENTS.md), on starting a system and testing
+it. `blood pkg info atria` says where they are.
+
 ## What the compiler won't let you do
 
 **Lose a question.** You can answer a `Reply`, refuse it, or keep it for later. You can't drop it.
@@ -275,7 +278,8 @@ breaks after 4 steps:
   [can't contain that yet](https://github.com/anomalyco/blood/issues/3113), and atria can't either. If some
   code worries you, put it in a program of its own and have a helper talk to it. If you use `run_saved`,
   what was saved is still there when you start again.
-- **A slow handler blocks its neighbours**, the other actors on the same worker. Their messages wait.
+- **A slow handler blocks its neighbours**, the other actors on the same worker. Their messages wait, and so do
+  their timers. But once a timer is due, its actor hears nothing else first.
 - **An `ask` [holds a thread](https://github.com/anomalyco/blood/issues/1881) until it's answered.** On most
   machines about 250 can wait at once. In a small container it can be far fewer. `atria.Questions` lets one
   thread wait for as many answers as you like, and ten thousand is in the tests. But then that one thread
@@ -288,9 +292,9 @@ breaks after 4 steps:
   still block on one. Don't. [tools/handlers.py](tools/handlers.py) finds the obvious cases. Run it in your
   own workspace.
 - **`explore` checks your handlers only**, and only what your script does. Full mailboxes and outboxes are
-  outside it. Its clock moves when a timer fires, when you add a pause, or when a caller gives up just as
-  one of those is due. So a bug that needs an hour needs an hour's pause. The number of orders grows fast.
-  Keep the stories short.
+  outside it, and its timers are never late. Its clock moves when a timer fires, when you add a pause, or
+  when a caller gives up just as one of those is due. So a bug that needs an hour needs an hour's pause. The
+  number of orders grows fast. Keep the stories short.
 
 ## About that heart
 
@@ -307,7 +311,8 @@ It comes out the same every time, whatever order the workers ran in. The code is
 
 ## Working on atria
 
-`tools/check.sh` runs everything, including a few handlers that must *not* compile.
+`tools/check.sh` runs everything, including a few handlers that must *not* compile. The examples you can run are
+in `programs`, and `tools/examples.sh` copies them to `examples`.
 You need Clang 16 or newer. No Clang? Point `ZIG` at a `zig` binary.
 
 Bugs and ideas go in [issues](https://github.com/dylbradley/atria/issues). [MIT](LICENSE) licensed.

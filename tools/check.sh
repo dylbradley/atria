@@ -18,14 +18,51 @@ said=$(cd "$(dirname "$vault")" && for args in "give O- 3" "take O- 2" "take O- 
 2 of O-, coming up
 we don't have 2 of O-
 thank you, that makes 5 of O-" ] || { echo "FAIL: the vault said: $said"; exit 1; }
-# What the README shows has to be the real thing.
+[ "$(blood run --release door.main 2>&1)" = "the O- door: Door.Open" ] || { echo "FAIL: the door"; exit 1; }
+# The copies that an install gets have to be the same as the programs.
+for file in programs/*/*.blood examples/*/*.blood; do
+  name=${file#*/}
+  [ "${name#*/}" = package.blood ] && [ "${file%%/*}" = programs ] && continue
+  cmp -s "programs/$name" "examples/$name" || { echo "FAIL: $name isn't the same in programs/ and examples/: edit the one in programs/ and run tools/examples.sh"; exit 1; }
+done
+# What the README and the guide show has to be the real thing.
 python3 - <<'PY'
 import glob, re, sys
 flat = lambda text: "\n".join(line.strip() for line in text.strip().splitlines())
-real = "\n".join(flat(open(name).read()) for name in sorted(glob.glob("examples/*/*.blood")))
-for block in re.findall(r"```blood\n(.*?)```", open("README.md").read(), re.S):
-    if flat(block) not in real: sys.exit("FAIL: a README block isn't in the examples:\n" + block)
+real = "\n".join(flat(open(name).read()) for name in sorted(glob.glob("programs/*/*.blood")))
+for page in ["README.md", "AGENTS.md"]:
+    for block in re.findall(r"```blood\n(.*?)```", open(page).read(), re.S):
+        if flat(block) not in real: sys.exit(f"FAIL: a block in {page} isn't in the examples:\n" + block)
 PY
+# An install, for real, with these files and a package cache of its own: everything the pages link to has to
+# arrive, and the first example has to work from there.
+(
+  new=$(mktemp -d)
+  mkdir "$new/atria"
+  git ls-files -co --exclude-standard | while read -r file; do [ -f "$file" ] && echo "$file"; done | tar -cf - -T - | tar -xf - -C "$new/atria"
+  cd "$new/atria"
+  git init -q
+  git add -A
+  git -c user.name=check -c user.email=check@localhost -c commit.gpgsign=false commit -qm check
+  cd "$new"
+  export BLOOD_PKG_CACHE=$new/cache
+  { blood new door && cd door && blood pkg add "file://$new/atria" --name atria --rev "$(git -C "$new/atria" rev-parse HEAD)" --caps Clock --caps Scheduler; } >"$new/log" 2>&1 || { cat "$new/log"; echo "FAIL: atria can't be installed"; exit 1; }
+  at=$(blood pkg info atria | sed -n 's/^ *cached: //p')
+  python3 - "$at" <<'PY'
+import os, re, sys
+for page in ["README.md", "AGENTS.md", "examples/README.md"]:
+    text = open(os.path.join(sys.argv[1], page)).read()
+    for link in re.findall(r"\]\(([^)#]+)[^)]*\)|(?:href|src)=\"([^\"]+)\"", text):
+        link = link[0] or link[1]
+        if "://" in link: continue
+        to = os.path.join(sys.argv[1], os.path.dirname(page), link)
+        if not (os.path.isfile(to) or os.path.isdir(to) and os.listdir(to)): sys.exit(f"FAIL: installed without {link}, which {page} links to")
+PY
+  rm -f main.blood
+  for file in "$at"/examples/door/*.blood; do cat "$file" >"$(basename "$file")"; done
+  blood test >"$new/log" 2>&1 || { cat "$new/log"; echo "FAIL: the door example doesn't work with an installed atria"; exit 1; }
+)
+echo "installed: the examples and the guide arrive, and the first example passes its tests there"
 blood run --release chat.main
 # The web example, for real: somebody opens a page, talks, reads the room back and is told the news.
 blood build web.main --release -o "${web:=$(mktemp -d)/web}" >/dev/null

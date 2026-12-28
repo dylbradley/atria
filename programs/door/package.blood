@@ -1,0 +1,5 @@
+Package {
+    name: "door"
+    entry: "door.main"
+    deps: [Dep { name: "atria" }]
+}

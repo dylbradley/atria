@@ -1,0 +1,78 @@
+/// What the vessels have to feed: a heart and five letters, in pixels.
+namespace art
+
+/// Half as wide as a letter's strokes.
+pub const BRUSH: f64 = 19.0
+
+/// A straight stroke from `a` to `b`, or a ring of `radius` around `a`.
+@derive(Copy)
+pub struct Stroke { a: Point, b: Point, radius: f64 }
+
+fn at(x: f64, y: f64) -> Point { Point { x, y } }
+
+fn line(a: Point, b: Point) -> Stroke { Stroke { a, b, radius: 0.0 } }
+
+/// The letters of `atria`, 0 to 4.
+pub fn letter(i: u64) -> Vec<Stroke> {
+    match i {
+        0 => letter_a(690.0),
+        1 => [
+            line(at(815.0, 192.0), at(815.0, 326.0)), line(at(815.0, 326.0), at(824.0, 343.0)),
+            line(at(824.0, 343.0), at(850.0, 347.0)), line(at(784.0, 256.0), at(850.0, 256.0)),
+        ],
+        2 => [
+            line(at(917.0, 253.0), at(917.0, 347.0)), line(at(917.0, 296.0), at(934.0, 264.0)),
+            line(at(934.0, 264.0), at(964.0, 254.0)),
+        ],
+        3 => [line(at(1030.0, 253.0), at(1030.0, 347.0)), line(at(1030.0, 192.0), at(1030.0, 193.0))],
+        _ => letter_a(1132.0),
+    }
+}
+
+fn letter_a(x: f64) -> Vec<Stroke> {
+    [Stroke { a: at(x, 300.0), b: at(x, 300.0), radius: 47.0 }, line(at(x + 48.0, 253.0), at(x + 48.0, 347.0))]
+}
+
+fn touches(s: Stroke, p: Point) -> bool {
+    if s.radius > 0.0 {
+        let off = distance(s.a, p) - s.radius
+        return off < BRUSH && off > -BRUSH
+    }
+    let dx = s.b.x - s.a.x
+    let dy = s.b.y - s.a.y
+    let along = ((p.x - s.a.x) * dx + (p.y - s.a.y) * dy) / (dx * dx + dy * dy)
+    distance(p, between(s.a, s.b, std.f64.clamp(along, 0.0, 1.0))) < BRUSH
+}
+
+/// Point `i` of a scatter over a `w` by `h` box at (`x`, `y`). The steps never line up, so the points
+/// don't form a grid.
+fn scatter(i: u64, x: f64, y: f64, w: f64, h: f64) -> Point {
+    let u = std.f64.rem_euclid(i.to_f64() * 0.7548776662466927, 1.0)
+    let v = std.f64.rem_euclid(i.to_f64() * 0.5698402909980532, 1.0)
+    at(x + u * w, y + v * h)
+}
+
+/// The left half of the heart, or the right.
+pub fn heart_flesh(right: bool) -> Vec<Point> {
+    let points: Vec<Point> = []
+    for i in 1..4200 {
+        let p = scatter(i, 84.0, 48.0, 492.0, 492.0)
+        let x = (p.x - 330.0) / 205.0
+        let y = (320.0 - p.y) / 205.0
+        let lift = y * 1.15 - std.f64.sqrt(std.f64.max(x, -x)) * 0.75
+        if x * x + lift * lift < 1.25 && (x > 0.0) == right { points.push(p) }
+    }
+    points
+}
+
+pub fn letter_flesh(i: u64) -> Vec<Point> {
+    let strokes = letter(i)
+    let points: Vec<Point> = []
+    for n in 1..8_000 {
+        let p = scatter(n, 600.0, 160.0, 640.0, 220.0)
+        let inside = false
+        for s in strokes { if touches(s, p) { inside = true } }
+        if inside { points.push(p) }
+    }
+    points
+}

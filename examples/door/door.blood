@@ -1,0 +1,65 @@
+/// Fridge doors that beep when somebody leaves them open. The code in AGENTS.md is from here.
+namespace door
+
+pub linear enum Msg {
+    Open,
+    Shut,
+    /// From the door to itself, half a minute after it was opened.
+    Beep,
+    Look { reply: atria.Reply<Door> },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Door { Shut, Open, Beeping }
+
+impl atria.Message for Msg {
+    fn refuse(move m: Msg) {
+        match move m {
+            .Look { reply } => reply.refuse(),
+            .Open | .Shut | .Beep => (),
+        }
+    }
+}
+
+@derive(Copy)
+pub struct Hinge { door: Door, timer: Option<atria.Pending> }
+
+impl atria.Actor<str, Msg, atria.NoWork> for Hinge {
+    /// Only opening a door brings it to life. Anything else is refused until then.
+    fn create(key: str, first: Msg) -> Option<Hinge> {
+        if first is .Open { .Some(Hinge { door: .Shut, timer: .None }) } else { .None }
+    }
+
+    fn handle(mut me: Hinge, mut ctx: atria.Context<str, Msg, atria.NoWork>, move msg: Msg) {
+        match move msg {
+            .Open => if me.door == .Shut {
+                me.door = .Open
+                me.timer = .Some(ctx.after(std.time.millis(30_000), .Beep))
+            },
+            .Shut => {
+                me.door = .Shut
+                // Otherwise it would beep at whoever opens it next.
+                if me.timer is .Some(t) { let _ = ctx.cancel(t) }
+            }
+            .Beep => me.door = .Beeping,
+            .Look { reply } => { let _ = reply.send(me.door) },
+        }
+    }
+
+    fn close(move me: Hinge) {}
+}
+
+pub fn main() needs { std.sys.Stdio } {
+    let seen = provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        atria.run<Hinge, str, Msg, Result<Door, atria.Error>>(.{}) { doors =>
+            try {
+                doors.tell("O-", .Open)?
+                doors.ask("O-", std.time.millis(100)) { move reply => Msg.Look { reply } }?
+            }
+        }
+    }
+    match seen {
+        .Ok(door) => std.sys.Stdio.eprintln("the O- door: $door"),
+        .Err(e) => std.sys.Stdio.eprintln("no answer: $e"),
+    }
+}

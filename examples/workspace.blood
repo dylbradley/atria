@@ -1,0 +1,3 @@
+// These files are to read, not to build. As a workspace of its own, this folder isn't part of the atria package,
+// neither here nor where somebody installs it. The programs they are from are in programs/.
+Workspace { members: [] }

@@ -1,0 +1,57 @@
+namespace vault
+
+fn give(pints: u64) -> Option<atria.Event<str, FridgeMsg>> { .Some(atria.Event.ask("O-", "the donor gives $pints") { move reply => FridgeMsg.Give { pints, reply } }) }
+
+fn take(who: str) -> Option<atria.Event<str, FridgeMsg>> { .Some(atria.Event.ask("O-", "$who takes 2") { move reply => FridgeMsg.Take { pints: 2, reply } }) }
+
+/// Dying at any point, and forgetting a fridge at any point, are both part of every story.
+priv const BAD_DAY: atria.Limits = atria.Limits { steps: 20, saved: true, crash: true, forget: true }
+
+/// Ana, and after her Ben.
+fn one_after_the_other(client: u64, step: u64) -> Option<atria.Event<str, FridgeMsg>> {
+    match step {
+        0 => give(3),
+        1 => take("Ana"),
+        2 => take("Ben"),
+        _ => .None,
+    }
+}
+
+test "no pint is given out twice, even if the power fails" {
+    let report = atria.explore<Fridge, str, FridgeMsg, atria.NoWork>(BAD_DAY, 1, one_after_the_other, atria.no_work) { now => now.told("true") <= 1 }
+    assert report.is_proved()
+}
+
+test "a donor who was thanked can count on it" {
+    let report = atria.explore<Fridge, str, FridgeMsg, atria.NoWork>(BAD_DAY, 1, one_after_the_other, atria.no_work) { now =>
+        // Whoever is first gets theirs, unless the lights went out while they waited.
+        now.heard(0, 0) != .Some("3") || now.heard(0, 1) != .Some("false")
+    }
+    assert report.is_proved()
+}
+
+test "files: what is saved is read back, and erased" {
+    provide { std.sys.MemFs(), Files("jars/deep") } {
+        assert (try atria.Store.load("O-")) == .Ok(.None)
+        assert (try atria.Store.erase("O-")) == .Ok(())
+        assert (try atria.Store.save("O-", "3")).is_ok()
+        assert (try atria.Store.save("o-", "4\nand a half")).is_ok()
+        assert (try atria.Store.save("O-", "5")).is_ok()
+        assert (try atria.Store.load("O-")) == .Ok(.Some("5"))
+        assert (try atria.Store.load("o-")) == .Ok(.Some("4\nand a half"))
+        assert (try atria.Store.erase("O-")).is_ok()
+        assert (try atria.Store.load("O-")) == .Ok(.None)
+        assert (try std.sys.Fs.list("jars/deep"))?.len() == 1
+        assert (try std.sys.Fs.write("jars/deep/bad.saved", [255])).is_ok()
+        assert (try atria.Store.load("bad")) is .Err(_)
+    }
+}
+
+test "files: no two keys share one, and none leaves the folder" {
+    assert file_of("a", "O-") == "a/+o-.saved"
+    assert file_of("a", "../é o+1") == "a/=46.=46.=47.=195.=169.=32.o=43.1.saved"
+    let names: Set<str> = Set.new()
+    let keys: Vec<str> = ["a", "A", "+a", "=65.", "a.", "a/", "", " ", "é", "aa", "aA", "Aa"]
+    for key in keys { let _ = names.insert(file_of("x", key).lower()) }
+    assert names.len() == keys.len()
+}

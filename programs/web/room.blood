@@ -1,0 +1,123 @@
+/// A chat room as an actor. It knows nothing about the web: pages open and close, people say things, and
+/// every new line goes out as a job.
+namespace web
+
+/// One line of the chat. `from` is empty when the room itself is speaking.
+@derive(Eq, Show, std.Json)
+pub struct Line { number: u64, from: str, text: str }
+
+/// What a page shows. `life` tells this room from any earlier one of the same name.
+@derive(Eq, Show, std.Json)
+pub struct View { life: u64, people: Vec<str>, lines: Vec<Line> }
+
+pub linear enum RoomMsg {
+    /// A page opened. Whoever sends this must make `visit` larger for every new page, also after a restart.
+    Open { visit: u64, name: str },
+    /// That page closed.
+    Close { visit: u64 },
+    /// Answers whether the room heard it. It listens only to people who are here.
+    Say { name: str, text: str, reply: atria.Reply<bool> },
+    Read { reply: atria.Reply<View> },
+    /// `name` has had no page open for a while.
+    Gone { name: str },
+    /// A line went out.
+    Sent,
+}
+
+impl atria.Message for RoomMsg {
+    fn refuse(move m: RoomMsg) {
+        match move m {
+            .Read { reply } => reply.refuse(),
+            .Say { name: _, text: _, reply } => reply.refuse(),
+            .Open { .. } | .Close { .. } | .Gone { .. } | .Sent => (),
+        }
+    }
+}
+
+/// A line on its way to every open page.
+@derive(std.Json)
+pub struct Publish { room: str, life: u64, line: Line }
+
+priv struct Visit { id: u64, name: str }
+
+/// Someone whose last page closed, and the timer that will say so.
+priv struct Leaver { name: str, timer: atria.Pending }
+
+/// `life` is the visit that opened it.
+pub struct Room { name: str, life: u64, visits: Vec<Visit>, leavers: Vec<Leaver>, lines: Vec<Line>, next: u64 }
+
+/// Lines a room remembers.
+priv const KEEP: u64 = 50
+/// How long someone can be without a page before the room says they left. Reloading takes less.
+priv const GRACE_MS: i64 = 3_000
+
+impl atria.Actor<str, RoomMsg, Publish> for Room {
+    fn create(key: str, first: RoomMsg) -> Option<Room> {
+        // Only a visitor opens a room. Reading or talking to an empty one doesn't.
+        match first {
+            .Open { visit, .. } => .Some(Room { name: key.clone(), life: visit, visits: [], leavers: [], lines: [], next: 1 }),
+            _ => .None,
+        }
+    }
+
+    fn handle(mut me: Room, mut ctx: atria.Context<str, RoomMsg, Publish>, move msg: RoomMsg) {
+        match move msg {
+            .Open { visit, name } => {
+                let back = room_forgive(mut me, mut ctx, name)
+                if !back && !room_has(me, name) { room_add(mut me, mut ctx, "", "$name came in") }
+                me.visits.push(Visit { id: visit, name })
+            }
+            .Close { visit } => {
+                let .Some(at) = me.visits.find_index({ v => v.id == visit }) else { return }
+                let gone = try me.visits.remove(at)
+                let .Ok(Visit { id: _, name }) = move gone else { return }
+                if !room_has(me, name) {
+                    let timer = ctx.after(std.time.millis(GRACE_MS), .Gone { name: name.clone() })
+                    me.leavers.push(Leaver { name, timer })
+                }
+            }
+            .Say { name, text, reply } => {
+                let here = room_has(me, name)
+                if here { room_add(mut me, mut ctx, move name, move text) }
+                let _ = reply.send(here)
+            }
+            .Read { reply } => { let _ = reply.send(View { life: me.life, people: room_people(me), lines: me.lines.clone() }) },
+            .Gone { name } => {
+                me.leavers.retain({ l => l.name != name })
+                room_add(mut me, mut ctx, "", "$name left")
+                // The last one out turns off the lights, and the room is forgotten.
+                if me.visits.len() == 0 && me.leavers.len() == 0 { ctx.stop() }
+            }
+            .Sent => (),
+        }
+    }
+
+    fn close(move me: Room) {}
+}
+
+fn room_has(me: Room, name: str) -> bool { me.visits.any({ v => v.name == name }) }
+
+/// Everyone who came in and hasn't been said to have left, so also those who may be back in a moment.
+fn room_people(me: Room) -> Vec<str> {
+    let people: Vec<str> = []
+    for v in me.visits { if !people.contains(v.name) { people.push(v.name.clone()) } }
+    for l in me.leavers { people.push(l.name.clone()) }
+    people
+}
+
+/// Cancels the "left" of someone who came back in time. Returns whether there was one.
+fn room_forgive(mut me: Room, mut ctx: atria.Context<str, RoomMsg, Publish>, name: str) -> bool {
+    let .Some(at) = me.leavers.find_index({ l => l.name == name }) else { return false }
+    let _ = ctx.cancel(me.leavers[at].timer)
+    me.leavers.try_remove(at).is_some()
+}
+
+fn room_add(mut me: Room, mut ctx: atria.Context<str, RoomMsg, Publish>, move from: str, move text: str) {
+    let line = Line { number: me.next, from, text }
+    me.next += 1
+    if me.lines.len() == KEEP { let _ = me.lines.try_remove(0) }
+    me.lines.push(line.clone())
+    // If too much is on its way out already, open pages miss this one until they read the room again.
+    let sent = try ctx.start(Publish { room: me.name.clone(), life: me.life, line })
+    if sent.is_err() { return }
+}

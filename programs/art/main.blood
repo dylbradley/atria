@@ -1,0 +1,144 @@
+/// Grows a heart and a word with atria and prints them as an SVG:
+/// `blood run --release art.main > docs/heart.svg`.
+namespace art
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let grown = provide { std.tasks.PoolTasks, std.sys.Clock.Live } { grow_all() }
+    match grown {
+        .Ok(vessels) => {
+            let svg = draw(vessels)
+            match try std.sys.Stdio.write_out(svg) { .Ok(_) => 0, .Err(_) => 1 }
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("the heart didn't grow: $e")
+            1
+        }
+    }
+}
+
+/// Where each trunk comes in, and the way it is heading.
+fn trunk(i: u64) -> (Point, Point) {
+    match i {
+        0 => (Point { x: 285.0, y: 18.0 }, Point { x: 306.0, y: 115.0 }),
+        1 => (Point { x: 357.0, y: 12.0 }, Point { x: 344.0, y: 115.0 }),
+        2 => (Point { x: 738.0, y: 0.0 }, Point { x: 738.0, y: 260.0 }),
+        3 => (Point { x: 815.0, y: 0.0 }, Point { x: 815.0, y: 200.0 }),
+        4 => (Point { x: 917.0, y: 0.0 }, Point { x: 917.0, y: 260.0 }),
+        5 => (Point { x: 1030.0, y: 0.0 }, Point { x: 1030.0, y: 200.0 }),
+        _ => (Point { x: 1180.0, y: 0.0 }, Point { x: 1180.0, y: 260.0 }),
+    }
+}
+
+/// Every vessel, in the same order each time, however the workers raced.
+fn grow_all() -> Result<Vec<Vessel>, atria.Error> needs { std.tasks.Tasks, std.sys.Clock } {
+    let config = atria.Config { outbox: 100_000, mailbox: 100_000, per_actor: 0 }
+    let grown = atria.run<Tissue, u64, HeartMsg, Result<Vec<Vessel>, atria.Error>>(config) { heart =>
+        try {
+            for i in 0..TRUNKS {
+                let (from, bend) = trunk(i)
+                let flesh = if i < 2 { heart_flesh(i == 1) } else { letter_flesh(i - 2) }
+                heart.tell(8 + i, .Grow { from, bend, flesh })?
+            }
+            heart.ask(HEART, std.time.millis(10_000)) { move reply => HeartMsg.Finish { reply } }?
+        }
+    }
+    match move grown {
+        .Ok(vessels) => {
+            vessels.sort_by() { a, b => a.key.cmp(b.key) }
+            .Ok(move vessels)
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Thickness in quarter pixels: a vessel is as wide as the flesh it feeds needs.
+fn thickness(feeds: u64) -> u64 { (std.f64.sqrt(feeds.to_f64()) * 1.55 + 3.2).to_u64() }
+
+fn draw(vessels: Vec<Vessel>) -> str {
+    let out = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 560" role="img" aria-label="A heart made of blood vessels, beside the word atria, also made of blood vessels">
+<style>
+.heart{transform-box:view-box;transform-origin:330px 290px;animation:beat 1.5s ease-in-out infinite}
+.pulse{fill:none;stroke:#ffd9d2;stroke-linecap:round;stroke-dasharray:3 45;animation:flow 1.5s linear infinite}
+@keyframes beat{0%,55%,100%{transform:scale(1)}12%{transform:scale(1.03)}22%{transform:scale(1.004)}32%{transform:scale(1.018)}}
+@keyframes flow{to{stroke-dashoffset:-48}}
+@media (prefers-reduced-motion:reduce){.heart,.pulse{animation:none}}
+</style>
+<rect width="1280" height="560" fill="#090909"/>
+<g fill="none" stroke="#2c0910" stroke-width="38" stroke-linecap="round" stroke-linejoin="round">
+"##
+    for i in 0..5 {
+        out.push("<path d=\"")
+        for s in letter(i) { push_stroke(mut out, s) }
+        out.push("\"/>\n")
+    }
+    out.push("</g>\n<g fill=\"none\" stroke-linecap=\"round\">\n<g class=\"heart\">\n")
+    draw_trunks(mut out, vessels, 0, 2)
+    out.push("</g>\n")
+    draw_trunks(mut out, vessels, 2, TRUNKS)
+    out.push("</g>\n</svg>\n")
+    out
+}
+
+/// Everything that hangs from trunks `first` up to `end`, thin vessels first so the trunks lie on top.
+fn draw_trunks(mut out: str, vessels: Vec<Vessel>, first: u64, end: u64) {
+    for level in 1..=80 { for t in first..end { draw_level(mut out, vessels, level, t) } }
+    let flow = ""
+    for v in vessels {
+        let t = trunk_of(v.key)
+        if v.key < 128 && t >= first && t < end { push_curve(mut flow, v) }
+    }
+    out.push("<path class=\"pulse\" stroke-width=\"2.2\" d=\"$flow\"/>\n")
+}
+
+fn draw_level(mut out: str, vessels: Vec<Vessel>, level: u64, trunk: u64) {
+    let d = ""
+    for v in vessels { if thickness(v.feeds) == level && trunk_of(v.key) == trunk { push_curve(mut d, v) } }
+    if d.is_empty() { return }
+    // Bright at the tips, dark in the trunks. The left atrium carries used, darker blood.
+    let depth = std.f64.min(level.to_f64() / 34.0, 1.0)
+    let used = trunk == 0
+    let tip: (f64, f64, f64) = if used { (150.0, 24.0, 58.0) } else { (240.0, 48.0, 66.0) }
+    let deep: (f64, f64, f64) = if used { (84.0, 12.0, 38.0) } else { (176.0, 14.0, 38.0) }
+    let r = std.f64.lerp(tip.0, deep.0, depth).to_u64()
+    let g = std.f64.lerp(tip.1, deep.1, depth).to_u64()
+    let b = std.f64.lerp(tip.2, deep.2, depth).to_u64()
+    out.push("<path stroke=\"rgb($r,$g,$b)\" stroke-width=\"")
+    push_num(mut out, level.to_f64() / 4.0)
+    out.push("\" d=\"$d\"/>\n")
+}
+
+fn push_curve(mut out: str, v: Vessel) {
+    out.push("M")
+    push_point(mut out, v.from)
+    out.push("Q")
+    push_point(mut out, v.bend)
+    out.push(" ")
+    push_point(mut out, v.to)
+}
+
+fn push_stroke(mut out: str, s: Stroke) {
+    if s.radius > 0.0 {
+        let r = s.radius.to_u64()
+        out.push("M")
+        push_point(mut out, Point { x: s.a.x - s.radius, y: s.a.y })
+        out.push("a$r $r 0 1 0 ${r * 2} 0a$r $r 0 1 0-${r * 2} 0")
+        return
+    }
+    out.push("M")
+    push_point(mut out, s.a)
+    out.push("L")
+    push_point(mut out, s.b)
+}
+
+fn push_point(mut out: str, p: Point) {
+    push_num(mut out, p.x)
+    out.push(" ")
+    push_num(mut out, p.y)
+}
+
+/// One decimal place is finer than anyone can see.
+fn push_num(mut out: str, x: f64) {
+    let tenths = (std.f64.max(x, 0.0) * 10.0 + 0.5).to_u64()
+    out.push("${tenths / 10}")
+    if tenths % 10 > 0 { out.push(".${tenths % 10}") }
+}
