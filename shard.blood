@@ -134,6 +134,12 @@ priv fn shard_handle<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discar
     }
 }
 
+/// The actor at `key`, if there is one.
+priv fn shard_who<K: std.Eq + std.Hash, A: ?Discard, M: ?Discard + std.Storable, J>(s: Shard<K, A, M, J>, key: K) -> Option<Owner> {
+    let .Some(at) = s.index.get_cloned(key) else { return .None }
+    match s.slots.view_linear()[at] { .Some(slot) => .Some(Owner { slot: at, life: slot.life }), .None => .None }
+}
+
 /// Whether the actor `owner` names is still alive.
 priv fn shard_alive<K, A: ?Discard, M: ?Discard + std.Storable, J>(s: Shard<K, A, M, J>, owner: Owner) -> bool {
     match s.slots.view_linear()[owner.slot] { .Some(slot) => slot.life == owner.life, .None => false }
@@ -188,6 +194,23 @@ priv fn shard_fire<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard 
     if at > now { return false }
     let .Some(alarm) = s.ctx.alarms.pop() else { return false }
     shard_ring(mut s, now, alarm.pending)
+}
+
+/// The first timer of `owner` that is due by `now`, among those set before the timer or job `before`.
+priv fn shard_due<K, A: ?Discard, M: ?Discard + std.Storable + Message, J>(mut s: Shard<K, A, M, J>, owner: Owner, now: u64, before: u64) -> Option<Pending> {
+    // Nearly always, nothing is due at all.
+    if (shard_next_alarm(mut s) ?? std.u64.MAX) > now { return .None }
+    let .Some(slot) = s.slots.view_linear()[owner.slot] else { return .None }
+    if slot.life != owner.life { return .None }
+    let first: Option<Alarm> = .None
+    for p in slot.mine {
+        if p.seq >= before { continue }
+        let .Some(w) = s.ctx.waiting.view_linear()[p.index] else { continue }
+        if w.seq != p.seq || w.timer.is_none() || w.at > now { continue }
+        let sooner = match first { .Some(f) => (w.at, p.seq) < (f.at, f.pending.seq), .None => true }
+        if sooner { first = .Some(Alarm { at: w.at, pending: p }) }
+    }
+    match first { .Some(f) => .Some(f.pending), .None => .None }
 }
 
 /// Delivers one timer's message now, or one that waited for a save. Its alarm, if still queued, is skipped

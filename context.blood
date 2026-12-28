@@ -70,7 +70,8 @@ priv fn context_new<K, M: ?Discard + std.Storable, J>(limit: u64, worker: u64) -
     }
 }
 
-/// The time this message is being handled, in nanoseconds from an arbitrary fixed point.
+/// The time this message is being handled, in nanoseconds from an arbitrary fixed point. No timer of this
+/// actor was due before it and is still to come.
 pub fn Context.now<K, M: ?Discard + std.Storable, J>(ctx: Context<K, M, J>) -> u64 {
     ctx.looked.store(true, .Relaxed)
     ctx.now
@@ -88,6 +89,9 @@ pub fn Context.tell<K, M: ?Discard + std.Storable + Message, J>(mut ctx: Context
 }
 
 /// Sends `msg` to this actor after `delay`, unless it is cancelled or the actor stops first.
+///
+/// On a busy worker it can come later, but still before anything else this actor hears once the time is up.
+/// So what a timer ends is over by then, and no handler has to check the clock for it.
 pub fn Context.after<K, M: ?Discard + std.Storable + Message, J>(mut ctx: Context<K, M, J>, delay: std.time.Duration, move msg: M) -> Pending {
     let at = ctx.now + std.num.max(delay.ns, 0).to_u64()
     let pending = context_wait(mut ctx, at, .Some(move msg))

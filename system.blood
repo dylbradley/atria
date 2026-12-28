@@ -728,16 +728,37 @@ priv fn report<K, A: ?Discard, M: ?Discard + std.Storable, J>(w: Worker<K, A, M,
     dial_set(dials, w.me, .FailedSaves, w.shard.failed)
 }
 
-/// Delivers `msg`, making its actor first if needed. That can be slow, so the handler gets the time
-/// after it. Refuses `msg` if there is no actor and none was made.
-priv fn deliver<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable, M: ?Discard + std.Storable + Message, J>(mut shard: Shard<K, A, M, J>, move key: K, move msg: M) needs { std.sys.Clock } {
-    if !shard_ready(mut shard, std.sys.Clock.now(), key, msg) {
-        shard.dropped += 1
-        Message.refuse(move msg)
-        return
+/// How often to look for timers that came due while others fired, before a message gets its turn anyway.
+priv const ROUNDS: u64 = 3
+
+/// Fires the timers of `who` that are already due, and returns the time at which it may handle something
+/// else: none of its timers is overdue then. [[explore]] counts on that. So whatever an actor is to handle,
+/// this comes first, and nothing may read the clock again in between.
+///
+/// Timers can bring up others that are due before they are done. In the last round the clock stands still,
+/// so that those are due no sooner than the time this returns, and nobody waits for ever.
+priv fn catch_up<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable, M: ?Discard + std.Storable + Message, J>(mut shard: Shard<K, A, M, J>, who: Option<Owner>) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let .Some(owner) = who else { return now }
+    for round in 1..=ROUNDS {
+        let before = shard.ctx.next_seq
+        let fired = false
+        loop {
+            let .Some(due) = shard_due(mut shard, owner, now, before) else { break }
+            let _ = shard_ring(mut shard, now, due)
+            fired = true
+            if round < ROUNDS { now = std.sys.Clock.now() }
+        }
+        if !fired { break }
     }
-    let at = shard.index.get_cloned(key) ?? 0
-    shard_handle(mut shard, std.sys.Clock.now(), at, move msg)
+    now
+}
+
+/// Makes sure there is an actor for `msg`, and returns when it may handle it: at `now`, or later if it had
+/// to be made, as that can be slow. `.None` if there is no actor and none was made.
+priv fn ready_at<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable, M: ?Discard + std.Storable + Message, J>(mut shard: Shard<K, A, M, J>, now: u64, key: K, msg: M) -> Option<u64> needs { std.sys.Clock } {
+    if shard.index.contains(key) { return .Some(now) }
+    if shard_ready(mut shard, now, key, msg) { .Some(std.sys.Clock.now()) } else { .None }
 }
 
 /// Deals with one envelope.
@@ -751,11 +772,16 @@ priv fn accept<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash
         }
         .Done { pending, msg } => {
             w.got += 1
-            let _ = shard_finish(mut w.shard, std.sys.Clock.now(), pending, move msg)
+            let who = context_owner(w.shard.ctx, pending)
+            let now = catch_up(mut w.shard, who)
+            let _ = shard_finish(mut w.shard, now, pending, move msg)
         }
         .Changed { key, ok } => {
             w.got += 1
-            shard_changed(mut w.shard, std.sys.Clock.now(), key, ok)
+            // Messages may have been waiting for this.
+            let who = shard_who(w.shard, key)
+            let now = catch_up(mut w.shard, who)
+            shard_changed(mut w.shard, now, key, ok)
         }
         .Loaded { key, ok, text } => {
             w.got += 1
@@ -815,8 +841,11 @@ priv fn hand_over<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.H
     match move e {
         .Tell { key, msg } | .Relay { key, msg } => {
             stand(sys, w.me, std.Hash.hash(key))
-            if wanted {
-                deliver(mut w.shard, move key, move msg)
+            let who = shard_who(w.shard, key)
+            let now = catch_up(mut w.shard, who)
+            let ready: Option<u64> = if wanted { ready_at(mut w.shard, now, key, msg) } else { .None }
+            if ready is .Some(start) {
+                shard_handle(mut w.shard, start, w.shard.index.get_cloned(key) ?? 0, move msg)
             } else {
                 w.shard.dropped += 1
                 Message.refuse(move msg)
@@ -824,9 +853,13 @@ priv fn hand_over<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.H
         }
         .Ask { key, msg, fate } => {
             stand(sys, w.me, std.Hash.hash(key))
+            // Before taking the question, as its time can run out meanwhile.
+            let who = shard_who(w.shard, key)
+            let now = catch_up(mut w.shard, who)
             let (_, ours) = fate.with { f => f.compare_exchange(QUEUED, TAKEN, .AcqRel, .Acquire) }
-            if ours && wanted && shard_ready(mut w.shard, std.sys.Clock.now(), key, msg) {
-                deliver(mut w.shard, move key, move msg)
+            let ready: Option<u64> = if ours && wanted { ready_at(mut w.shard, now, key, msg) } else { .None }
+            if ready is .Some(start) {
+                shard_handle(mut w.shard, start, w.shard.index.get_cloned(key) ?? 0, move msg)
             } else {
                 // Say so before the caller sees its reply dropped.
                 if ours {

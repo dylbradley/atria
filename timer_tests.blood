@@ -1,0 +1,325 @@
+namespace atria
+
+// A timer that is due goes before anything else its actor hears, however late the worker is. `explore` never
+// tries it the other way round, so anything else would make its proofs wrong.
+
+fn busy_ms(ms: u64) {
+    // Each of these takes 10 ms, as a handler with a lot to do would.
+    for _ in 0..ms / 10 { let _ = std.Hash.hash(SlowKey { n: 1 }) }
+}
+
+/// One seat, held for 60 seconds. The desk trusts its timer: it never looks at the clock.
+linear enum TicketMsg {
+    Hold { who: str, reply: Reply<bool> },
+    Buy { who: str, reply: Reply<bool> },
+    Over,
+    /// Keeps the worker busy.
+    Drag { ms: u64 },
+}
+
+impl Message for TicketMsg {
+    fn refuse(move m: TicketMsg) {
+        match move m {
+            .Hold { who: _, reply } | .Buy { who: _, reply } => reply.refuse(),
+            .Drag { ms: _ } => (),
+            .Over => (),
+        }
+    }
+}
+
+struct Ticket { held: Option<str>, timer: Option<Pending>, sold: Option<str> }
+
+impl Actor<str, TicketMsg, NoWork> for Ticket {
+    fn create(key: str, first: TicketMsg) -> Option<Ticket> { .Some(Ticket { held: .None, timer: .None, sold: .None }) }
+    fn handle(mut me: Ticket, mut ctx: Context<str, TicketMsg, NoWork>, move msg: TicketMsg) {
+        match move msg {
+            .Hold { who, reply } => {
+                let free = me.held.is_none() && me.sold.is_none()
+                if reply.send(free) && free {
+                    me.held = .Some(who)
+                    me.timer = .Some(ctx.after(std.time.millis(60_000), .Over))
+                }
+            }
+            .Buy { who, reply } => {
+                let theirs = me.held == .Some(who.clone())
+                if reply.send(theirs) && theirs {
+                    if me.timer is .Some(t) { let _ = ctx.cancel(t) }
+                    me.held = .None
+                    me.sold = .Some(who)
+                }
+            }
+            .Over => me.held = .None,
+            .Drag { ms } => busy_ms(ms),
+        }
+    }
+    fn close(move me: Ticket) {}
+}
+
+fn hold(desk: System<str, TicketMsg, NoWork>, who: str) -> bool needs { std.sys.Clock } fails { Error } {
+    desk.ask("show", std.time.millis(1_000)) { move reply => TicketMsg.Hold { who: who.clone(), reply } }?
+}
+
+fn buy(desk: System<str, TicketMsg, NoWork>, who: str) -> bool needs { std.sys.Clock } fails { Error } {
+    desk.ask("show", std.time.millis(1_000)) { move reply => TicketMsg.Buy { who: who.clone(), reply } }?
+}
+
+/// Ana holds the seat, waits `ms` and buys it.
+fn hold_wait_buy(step: u64, ms: i64) -> Option<Event<str, TicketMsg>> {
+    match step {
+        0 => .Some(Event.ask("show", "Ana holds") { move reply => TicketMsg.Hold { who: "Ana", reply } }),
+        1 => .Some(Event.pause(std.time.millis(ms))),
+        2 => .Some(Event.ask("show", "Ana buys") { move reply => TicketMsg.Buy { who: "Ana", reply } }),
+        _ => .None,
+    }
+}
+
+test "the ticket desk doesn't sell a seat after its 60 seconds, as explore says, even when the worker is busy" (seed: u64) {
+    let r = explore<Ticket, str, TicketMsg, NoWork>(.{}, 1, { _, n => hold_wait_buy(n, 60_001) }, no_work) { s => s.heard(0, 2) != .Some("true") }
+    assert r.is_proved()
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Ticket, str, TicketMsg, Result<(bool, bool, bool), Error>>(Config { workers: 1 }) { desk =>
+            try {
+                let held = hold(desk, "Ana")?
+                wait(59_990)
+                // The next desk keeps the worker until after Ana's time is up, with her message in line.
+                desk.tell("next door", .Drag { ms: 50 })?
+                wait(15)
+                let sold = buy(desk, "Ana")?
+                (held, sold, hold(desk, "Ben")?)
+            }
+        }
+        assert got? == (true, false, true)
+    }
+}
+
+// The same promise for everything else an actor can hear.
+
+@derive(Copy)
+enum DueMsg {
+    /// Sets a timer that is to fire in `ms`.
+    Set { ms: i64 },
+    Ring { at: u64 },
+    Poke,
+    Drag { ms: u64 },
+    /// Has the actor at `to` poked, by a message from this one.
+    Send { to: u64 },
+    /// Starts a job that pokes.
+    Work { ms: u64 },
+    /// Saves, and then pokes.
+    Keep,
+    /// Takes 10 ms and sets the next of its kind to be due before that is over, for ever.
+    Spin { at: u64 },
+    Quit,
+}
+
+impl Message for DueMsg { fn refuse(move m: DueMsg) {} }
+
+/// Counts what it heard while a timer was overdue.
+struct Timely { key: u64, waiting: Vec<u64>, late: u64, pokes: u64, disorder: u64, last: u64 }
+
+impl Actor<u64, DueMsg, u64> for Timely {
+    fn create(key: u64, first: DueMsg) -> Option<Timely> { .Some(Timely { key, waiting: [], late: 0, pokes: 0, disorder: 0, last: 0 }) }
+    fn handle(mut me: Timely, mut ctx: Context<u64, DueMsg, u64>, move msg: DueMsg) {
+        let now = ctx.now()
+        if now < me.last { me.disorder += 1 }
+        me.last = now
+        let timer = match msg { .Ring { at } | .Spin { at } => at, _ => 0 }
+        if timer > 0 {
+            // Timers go by when they are due.
+            if me.waiting.any({ w => w < timer }) || timer > now { me.disorder += 1 }
+            if me.waiting.find_index({ w => w == timer }) is .Some(i) { let _ = me.waiting.try_remove(i) }
+        } else if me.waiting.any({ w => w < now }) { me.late += 1 }
+        match move msg {
+            .Set { ms } => {
+                let at = now + ms.to_u64() * 1_000_000
+                me.waiting.push(at)
+                let _ = ctx.after(std.time.millis(ms), .Ring { at })
+            }
+            .Ring { at: _ } => (),
+            .Poke => me.pokes += 1,
+            .Drag { ms } => busy_ms(ms),
+            .Send { to } => ctx.tell(to, .Poke) ?? (),
+            .Work { ms } => { let _ = try ctx.start(ms) },
+            .Keep => ctx.save_then(.Poke),
+            .Spin { at: _ } => {
+                busy_ms(10)
+                let at = now + 5_000_000
+                me.waiting.push(at)
+                let _ = ctx.after(std.time.millis(5), .Spin { at })
+            }
+            .Quit => ctx.stop(),
+        }
+    }
+    fn close(move me: Timely) {}
+    /// So that a test can read it in the store: messages, those heard while a timer was overdue, what came in
+    /// the wrong order, and timers still waiting.
+    fn save(me: Timely) -> Option<str> { .Some("${me.pokes} ${me.late} ${me.disorder} ${me.waiting.len()}") }
+}
+
+fn pokers(team: Team<u64, DueMsg, u64>) needs { std.tasks.Tasks, std.sys.Clock } {
+    team.work(2) { move ms =>
+        wait(ms.to_i64())
+        DueMsg.Poke
+    }
+}
+
+/// Runs `body` with one worker and returns what each actor had to say at the end.
+fn timely(rig: Rig, workers: u64, finish_ms: i64, body: |System<u64, DueMsg, u64>| -> () from {}) needs { std.tasks.Tasks, std.sys.Clock } {
+    provide { Rigged(rig) } {
+        run_saved<Timely, u64, DueMsg, u64, ()>(Config { workers, finish: std.time.millis(finish_ms) }, { team => pokers(team) }) { all => body(all) }
+    }
+}
+
+fn say(all: System<u64, DueMsg, u64>, key: u64, move msg: DueMsg) { assert (try all.tell(key, move msg)).is_ok() }
+
+test "a due timer goes before a message from another actor" (seed: u64) {
+    let rig = rig_new(0, 0)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        timely(rig, 1, 1_000) { all =>
+            say(all, 1, .Set { ms: 20 })
+            // All in one go: the timer comes due while the worker is at it.
+            say(all, 2, .Send { to: 1 })
+            say(all, 2, .Drag { ms: 40 })
+            say(all, 2, .Send { to: 1 })
+        }
+    }
+    let kept = rig_kept(rig, "1")
+    rig_release(move rig)
+    assert kept == .Some("2 0 0 0")
+}
+
+test "a due timer goes before the result of a job" (seed: u64) {
+    let rig = rig_new(0, 0)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        timely(rig, 1, 1_000) { all =>
+            say(all, 1, .Set { ms: 25 })
+            say(all, 1, .Work { ms: 5 })
+            wait(1)
+            say(all, 2, .Drag { ms: 50 })
+        }
+    }
+    let kept = rig_kept(rig, "1")
+    rig_release(move rig)
+    assert kept == .Some("1 0 0 0")
+}
+
+test "a due timer goes before a message that waited for a save" (seed: u64) {
+    let rig = rig_new(5, 0)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        timely(rig, 1, 1_000) { all =>
+            // Loading and saving take 5 ms each. Actor 2 is loaded at 13 ms and then keeps the worker, while
+            // the save of actor 1 is done and its timer comes due.
+            say(all, 1, .Set { ms: 35 })
+            wait(8)
+            say(all, 2, .Drag { ms: 50 })
+            wait(2)
+            say(all, 1, .Keep)
+        }
+    }
+    let kept = rig_kept(rig, "1")
+    rig_release(move rig)
+    assert kept == .Some("1 0 0 0")
+}
+
+test "no actor ever hears anything while a timer of its own is overdue" (seed: u64, mut t: std.Tape) {
+    let rig = rig_new(2, 0)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        timely(rig, 2, 1_000) { all =>
+            for _ in 0..60 {
+                let key = t.pick(3)
+                match t.pick(9) {
+                    0 | 1 | 2 => say(all, key, .Set { ms: t.pick(40).to_i64() }),
+                    3 => say(all, key, .Drag { ms: 10 * t.pick(4) }),
+                    4 => say(all, key, .Send { to: t.pick(3) }),
+                    5 => say(all, key, .Work { ms: t.pick(20) }),
+                    6 => say(all, key, .Keep),
+                    7 => say(all, key, .Poke),
+                    _ => wait(t.pick(30).to_i64()),
+                }
+            }
+        }
+    }
+    let kept = [rig_kept(rig, "$key") ?? "0 0 0 0" for key in 0..3]
+    rig_release(move rig)
+    for all in kept { assert all.ends_with(" 0 0 0") }
+}
+
+test "timers that never rest hold up neither their actor's messages nor its neighbours'" (seed: u64) {
+    let rig = rig_new(0, 0)
+    let took = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let start = std.sys.Clock.now()
+        timely(rig, 1, 0) { all =>
+            say(all, 1, .Spin { at: 0 })
+            wait(100)
+            for _ in 0..5 {
+                say(all, 1, .Poke)
+                say(all, 2, .Poke)
+            }
+        }
+        elapsed_ms(start)
+    }
+    let kept = (rig_kept(rig, "1"), rig_kept(rig, "2"))
+    rig_release(move rig)
+    // One timer is always waiting.
+    assert kept == (.Some("5 0 0 1"), .Some("5 0 0 0"))
+    assert took < 3_000
+}
+
+test "a message behind a slow timer is told the time it starts at" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Lag, u64, LagMsg, Result<u64, Error>>(Config { workers: 1 }) { all =>
+            try {
+                let start = std.sys.Clock.now()
+                // Due after 1 ms and taking 10, but the worker is busy until 10 ms are over.
+                all.tell(1, .TwoTimers)?
+                all.tell(2, .Drag)?
+                (all.ask(1, std.time.millis(500)) { move reply => LagMsg.Set { reply } }? - start) / 1_000_000
+            }
+        }
+        assert got? == 20
+    }
+}
+
+/// Stops when its timer fires, and refuses to start with a question.
+linear enum ShopMsg { Open { ms: i64 }, Enter { reply: Reply<u64> }, Shut, Drag }
+
+impl Message for ShopMsg {
+    fn refuse(move m: ShopMsg) {
+        match move m { .Enter { reply } => reply.refuse(), .Open { ms: _ } => (), .Shut | .Drag => () }
+    }
+}
+
+@derive(Copy)
+struct Shop { visitors: u64 }
+
+impl Actor<u64, ShopMsg, NoWork> for Shop {
+    fn create(key: u64, first: ShopMsg) -> Option<Shop> { if first is .Enter { reply: _ } { .None } else { .Some(Shop { visitors: 0 }) } }
+    fn handle(mut me: Shop, mut ctx: Context<u64, ShopMsg, NoWork>, move msg: ShopMsg) {
+        match move msg {
+            .Open { ms } => { let _ = ctx.after(std.time.millis(ms), .Shut) },
+            .Enter { reply } => {
+                me.visitors += 1
+                let _ = reply.send(me.visitors)
+            }
+            .Shut => ctx.stop(),
+            .Drag => busy_ms(30),
+        }
+    }
+    fn close(move me: Shop) {}
+}
+
+test "a question for an actor whose time was up is told that no handler ran" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let got = run<Shop, u64, ShopMsg, Result<(u64, Error), Error>>(Config { workers: 1 }) { shops =>
+            try {
+                shops.tell(1, .Open { ms: 20 })?
+                let first = shops.ask(1, std.time.millis(500)) { move reply => ShopMsg.Enter { reply } }?
+                shops.tell(2, .Drag)?
+                wait(1)
+                let e = try { let _ = shops.ask(1, std.time.millis(500)) { move reply => ShopMsg.Enter { reply } }?; Error.Full } catch { why => why }
+                (first, e)
+            }
+        }
+        assert got? == (1, Error.Unavailable)
+    }
+}
