@@ -125,3 +125,42 @@ test "a job from before a crash isn't taken for one from after it" {
     let after = explore<Jar, u64, JarMsg, u64>(Limits { saved: true, crash: true, steps: 10 }, 1, { _, n => cook_twice(n) }, as_many) { s => s.heard(0, 3) != .Some("7") }
     assert after.story.is_some()
 }
+
+test "the program can die after the last event too" {
+    let r = explore<Jar, u64, JarMsg, u64>(Limits { saved: true, crash: true }, 1, { _, n => if n == 0 { .Some(Event.tell(1, "Ana puts 1 in", JarMsg.Put { beans: 1 })) } else { .None } }, cooked) { s => s.count { _, _ => true } == 1 }
+    assert r.to_str() == "breaks after 2 steps:\n  1. Ana puts 1 in\n  2. the program dies and starts again"
+}
+
+/// Says 100 more once it was loaded, and puts two in whenever somebody looks.
+@derive(Copy)
+struct Sticky { beans: u64, loaded: bool }
+
+impl Actor<u64, JarMsg, NoWork> for Sticky {
+    fn create(key: u64, first: JarMsg) -> Option<Sticky> { .Some(Sticky { beans: 0, loaded: false }) }
+    fn handle(mut me: Sticky, mut ctx: Context<u64, JarMsg, NoWork>, move msg: JarMsg) {
+        match move msg {
+            .Put { beans } => me.beans += beans,
+            .Look { reply } => {
+                let _ = reply.send(me.beans + if me.loaded { 100 } else { 0 })
+                me.beans += 2
+            }
+            other => Message.refuse(move other),
+        }
+    }
+    fn close(move me: Sticky) {}
+    fn save(me: Sticky) -> Option<str> { .Some("${me.beans}") }
+    fn load(key: u64, saved: str) -> Option<Sticky> { .Some(Sticky { beans: (try std.num.parse_u64(saved)).ok() ?? return .None, loaded: true }) }
+}
+
+fn put_and_look_twice(step: u64) -> Option<Event<u64, JarMsg>> {
+    match step {
+        0 => .Some(Event.tell(1, "Ana puts 1 in", JarMsg.Put { beans: 1 })),
+        1 | 2 => .Some(Event.ask(1, "Ana looks") { move reply => JarMsg.Look { reply } }),
+        _ => .None,
+    }
+}
+
+test "an idle actor can hear more while it is being saved, and then the program dies" {
+    let r = explore<Sticky, u64, JarMsg, NoWork>(Limits { saved: true, crash: true, forget: true }, 1, { _, n => put_and_look_twice(n) }, no_work) { s => s.heard(0, 1) != .Some("1") || s.heard(0, 2) != .Some("101") }
+    assert r.to_str() == "breaks after 5 steps:\n  1. Ana puts 1 in\n  2. 1 is idle and being saved\n  3. Ana looks -> 1\n  4. the program dies and starts again, with 1 of 1 saves made\n  5. Ana looks -> 101"
+}

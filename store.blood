@@ -5,7 +5,29 @@ namespace atria
 @derive(Eq, Show)
 pub struct StoreError { pub why: str }
 
-/// Keeps the text of saved actors by key, written with `std.Show`. Write a layer over your files or
+/// What an actor's key is called in a [[Store]]. Text, whole numbers and `bool` have it already. Write it for a
+/// key type of your own:
+///
+/// ```blood
+/// impl atria.Named for Seat { fn name(key: Seat) -> str { "${key.row}-${key.number}" } }
+/// ```
+///
+/// Two keys with one name would overwrite each other, so take care with text that could hold your separator.
+/// And if a later version of your program changes a name, it won't find what was saved under the old one.
+pub trait Named { fn name(key: Self) -> str }
+
+impl Named for str { fn name(key: str) -> str { key.clone() } }
+impl Named for bool { fn name(key: bool) -> str { "$key" } }
+impl Named for u8 { fn name(key: u8) -> str { "$key" } }
+impl Named for u16 { fn name(key: u16) -> str { "$key" } }
+impl Named for u32 { fn name(key: u32) -> str { "$key" } }
+impl Named for u64 { fn name(key: u64) -> str { "$key" } }
+impl Named for i8 { fn name(key: i8) -> str { "$key" } }
+impl Named for i16 { fn name(key: i16) -> str { "$key" } }
+impl Named for i32 { fn name(key: i32) -> str { "$key" } }
+impl Named for i64 { fn name(key: i64) -> str { "$key" } }
+
+/// Keeps the text of saved actors by the [[Named]] name of their key. Write a layer over your files or
 /// database and provide it around [[run_saved]].
 ///
 /// Several calls can run at once, but never two for the same key. [[Store.save]] must be all or nothing:
@@ -58,6 +80,8 @@ priv fn shard_change<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discar
         return
     }
     c.next = .Some(want)
+    // Whoever waited to hear of a save went when the actor stopped.
+    if want is .Erase { c.then = [] }
     for p in then { c.then.push(p) }
     s.changes.insert(key.clone(), move c)
 }

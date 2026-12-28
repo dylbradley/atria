@@ -87,7 +87,7 @@ pub struct Config {
     /// means no limit. Messages from other actors count, but aren't turned away. Counting is by a hash of
     /// the key, so about one actor in four thousand shares its limit with a given other one.
     pub per_actor: u64 = 256,
-    /// Messages, and separately jobs, that one worker's actors can have waiting to go out.
+    /// Messages, and separately jobs and [[Context.save_then]]s, that one worker's actors can have waiting.
     pub outbox: u64 = 1024,
     /// Forgets an actor this long after its last message, if it has no timer or job. Zero, the default,
     /// keeps every actor in memory until it stops. Forgetting loses its state, unless [[run_saved]] keeps

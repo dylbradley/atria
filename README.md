@@ -137,6 +137,8 @@ fn load(key: str, saved: str) -> Option<Fridge> {
 Start it with `atria.run_saved`. A fridge is loaded when its first message arrives, and saved at the end or
 whenever a handler says `ctx.save()`. Where the text goes is up to you: a `Store` is three functions,
 `load`, `save` and `erase`. The example has [one that keeps files](examples/vault/files.blood), yours to copy.
+If your keys aren't text or whole numbers, say what each one is called with `atria.Named`, and make sure no
+two share a name.
 
 Now for the part people get wrong. You thank a donor, the power fails, and the pints were never written
 down. So save first and thank after:
@@ -159,7 +161,7 @@ breaks after 3 steps:
   3. Ana takes 2 -> false
 ```
 
-The real thing was put through it too: killed 25 times while it was busy. It had confirmed 29,617 pints by
+The real thing was put through it too: killed 25 times while it was busy. It had confirmed 32,509 pints by
 then, and it still had every one of them.
 
 ## Putting them to bed
@@ -178,7 +180,7 @@ These are the other settings, all in `atria.Config`:
 | `workers` | 4 | Tasks that run the actors |
 | `mailbox` | 1024 | Messages that can wait for each worker. After that you get `Full` |
 | `per_actor` | 256 | How many of those can be for one actor, so a popular one can't crowd out the rest |
-| `outbox` | 1024 | Messages, and jobs, that a worker's actors can have waiting to go out |
+| `outbox` | 1024 | Messages that a worker's actors can have waiting to go out. The same goes for jobs, and for `save_then` |
 | `idle` | never | When to forget a quiet actor |
 | `finish` | no time | How long to go on for messages, jobs and timers still under way when you're done |
 | `keepers` | 4 | How many actors `run_saved` loads or saves at once |

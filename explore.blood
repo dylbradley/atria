@@ -9,7 +9,8 @@ pub struct Limits {
     pub steps: u64 = 12,
     /// The most orders to try before giving up.
     pub orders: u64 = 200_000,
-    /// Whether an actor with no timer or job may be forgotten at any point, as [[Config]] `idle` does.
+    /// Whether an actor with no timer or job may be forgotten at any point, as [[Config]] `idle` does. With
+    /// `saved` and `crash`, more messages may come while it is being saved for that, and then it stays.
     pub forget: bool = false,
     /// Whether actors are kept in a [[Store]], as in [[run_saved]]. Then an actor that is forgotten is saved
     /// first, and comes back with its next message.
@@ -200,6 +201,7 @@ pub fn explore<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash
                     }
                     .Timer { pending } => world_ring(mut world, pending),
                     .Forget { slot } => world_forget(mut world, slot),
+                    .Idle { slot } => world_idle(mut world, slot),
                     .Write { index } => world_write(mut world, index),
                     .Crash { landed } => world_crash(mut world, landed),
                 }
@@ -239,7 +241,7 @@ pub fn explore<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash
 
 @derive(Copy) priv enum Ending { Finished, Cut, Broken }
 
-@derive(Copy) priv enum Step { Client { index: u64, gone: bool }, GiveUp { index: u64, late: bool }, Wire { index: u64 }, Job { index: u64 }, Timer { pending: Pending }, Forget { slot: u64 }, Write { index: u64 }, Crash { landed: u64 } }
+@derive(Copy) priv enum Step { Client { index: u64, gone: bool }, GiveUp { index: u64, late: bool }, Wire { index: u64 }, Job { index: u64 }, Timer { pending: Pending }, Forget { slot: u64 }, Idle { slot: u64 }, Write { index: u64 }, Crash { landed: u64 } }
 
 /// Moves to the next untried order. Returns `false` when there is none.
 priv fn next_path(mut path: Vec<Choice>) -> bool {
@@ -385,12 +387,16 @@ priv fn world_options<K: std.Eq + std.Hash, A: ?Discard, M: ?Discard + std.Stora
     if shard_next_alarm(mut w.shard) is .Some(at) { if at <= soon { add_timers(w.shard, at, mut steps) } }
     if w.limits.forget {
         for i in 0..w.shard.slots.len() {
-            if w.shard.slots.view_linear()[i] is .Some(s) { if s.mine.len() == 0 && !w.shard.changes.contains(s.key) { steps.push(.Forget { slot: i }) } }
+            let .Some(s) = w.shard.slots.view_linear()[i] else { continue }
+            if s.mine.len() > 0 || w.shard.changes.contains(s.key) { continue }
+            steps.push(.Forget { slot: i })
+            // Only dying shows the difference between being saved and having been.
+            if w.limits.saved && w.limits.crash && !w.crashed && s.clean != .Some(s.version) { steps.push(.Idle { slot: i }) }
         }
     }
     for i in 0..w.writes.len() { steps.push(.Write { index: i }) }
-    // Dying before anything happened, or after everything has, changes nothing anybody can see.
-    if w.limits.crash && !w.crashed && w.story.len() > 0 && steps.len() > 0 {
+    // Dying before anything happened changes nothing anybody can see.
+    if w.limits.crash && !w.crashed && w.story.len() > 0 {
         for landed in 0..(1 << std.num.min(w.writes.len(), MOST_WRITES)) { steps.push(.Crash { landed }) }
         if w.writes.len() > MOST_WRITES { w.overloaded = true }
     }
@@ -585,6 +591,12 @@ priv fn world_forget<K: std.Eq + std.Hash + std.Clone + std.Storable + std.Show,
     w.shard.free.push(slot)
     w.story.push(if saved { "${s.key} is saved and forgotten" } else { "${s.key} is forgotten" })
     slot_close<K, A, M, J>(move s)
+}
+
+/// An idle actor is about to be forgotten, so it is being saved. It may get another message first.
+priv fn world_idle<K: std.Eq + std.Hash + std.Clone + std.Storable + std.Show, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable, J>(mut w: World<K, A, M, J>, slot: u64) {
+    if w.shard.slots.view_linear()[slot] is .Some(s) { w.story.push("${s.key} is idle and being saved") }
+    let _ = shard_is_safe(mut w.shard, slot)
 }
 
 priv fn world_close<K, A: ?Discard + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(move w: World<K, A, M, J>) -> Vec<str> {

@@ -95,7 +95,8 @@ pub fn Questions.ask<R: std.Portable, K: std.Hash + std.Portable, M: ?Discard + 
 }
 
 /// Waits for any question to be over, and says which one and how it ended. Answers come in the order they
-/// were given. Returns `.None` when no question is left.
+/// were given. One that is there when you call this counts, even if it came after its time was up, as the
+/// handler was told that it was heard. Returns `.None` when no question is left.
 pub fn Questions.next<R: std.Portable>(mut q: Questions<R>) -> Option<(u64, Result<R, Error>)> needs { std.sys.Clock } {
     let hold: u64 = 0
     while Questions.waiting(q) > 0 {

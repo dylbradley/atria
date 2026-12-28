@@ -471,3 +471,115 @@ test "an actor that never rests doesn't hold up the end for longer than allowed"
         assert elapsed_ms(start) >= 990 && elapsed_ms(start) < 1_100
     }
 }
+
+test "actors that keep bringing up others don't hold up the end" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        for finish_ms in [0i64, 25] {
+            let rig = rig_new(10, 0)
+            defer rig_release(move rig)
+            let start = std.sys.Clock.now()
+            // Each jar has to be loaded before it can pass it on.
+            let sent = shop<bool>(rig, Config { workers: 1, finish: std.time.millis(finish_ms) }) { jars => (try jars.tell(1, .Pass { left: 200 })).is_ok() }
+            assert sent
+            assert rig_kept(rig, "1") == .Some("1")
+            assert elapsed_ms(start) < 60
+        }
+    }
+}
+
+test "the last try comes in time, even if the one before just failed" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        // How long to stay once the first save has failed, how long to go on after that, and how many fail.
+        let cases: Vec<(i64, i64, u64)> = [(0, 300, 1), (100, 0, 1), (100, 300, 1)]
+        for (stay, finish_ms, bad) in cases {
+            let rig = rig_new(1, bad)
+            defer rig_release(move rig)
+            let start = std.sys.Clock.now()
+            let sent = shop<bool>(rig, Config { finish: std.time.millis(finish_ms) }) { jars =>
+                let a = try jars.tell(1, .Put { beans: 1 })
+                let b = stay == 0 || (try jars.tell(1, .Save)).is_ok()
+                wait(stay)
+                a.is_ok() && b
+            }
+            assert sent
+            assert rig_kept(rig, "1") == .Some("1")
+            assert elapsed_ms(start) < stay.to_u64() + finish_ms.to_u64() + 20
+        }
+    }
+}
+
+test "promises to a store that is stuck are kept to a limit" {
+    let s: Shard<u64, Jar, JarMsg, u64> = shard_new(Config { outbox: 4 }, 0)
+    s.ctx.saving = true
+    let refused: u64 = 0
+    for i in 0..100 {
+        let ch = std.sync.Channel.new<u64>(1)
+        let _ = shard_deliver(mut s, i, 1, JarMsg.PutSafely { beans: 1, reply: Reply { to: Caller.Waiting { sink: ch.sink() } } })
+        if ch.is_closed() { refused += 1 }
+        std.sync.Channel.release(move ch)
+    }
+    assert (refused, s.ctx.overloaded, s.ctx.promised) == (96, 96, 4)
+    // The save under way, and then one with everything.
+    assert queue_len(s.chores) == 1
+    shard_changed(mut s, 100, 1, true)
+    assert s.ctx.promised == 3
+    let last: Chore<u64> = Chore.Erase { key: 0 }
+    while queue_pop(mut s.chores) is .Some(chore) { last = chore }
+    assert last is .Save { key: 1, text: "100" }
+    shard_changed(mut s, 101, 1, true)
+    assert s.ctx.promised == 0
+    // Nor do those of actors that have stopped pile up.
+    for i in 0..100 {
+        let _ = shard_deliver(mut s, i, 1, JarMsg.Smash)
+        let ch = std.sync.Channel.new<u64>(1)
+        let _ = shard_deliver(mut s, i, 1, JarMsg.PutSafely { beans: 1, reply: Reply { to: Caller.Waiting { sink: ch.sink() } } })
+        std.sync.Channel.release(move ch)
+    }
+    assert s.ctx.promised == 1
+    assert (match s.changes.get_view(1) { .Some(c) => c.waiting.len() + c.then.len(), .None => 0 }) == 1
+    let _ = shard_close(move s)
+}
+
+@derive(Eq, Hash, Show)
+struct Shelf { room: str, spot: str }
+
+/// However they are cut, no two names are the same: the first number says where the room ends.
+impl Named for Shelf { fn name(key: Shelf) -> str { "${key.room.len()} ${key.room}${key.spot}" } }
+
+@derive(Copy)
+struct Box { beans: u64 }
+
+impl Actor<Shelf, JarMsg, NoWork> for Box {
+    fn create(key: Shelf, first: JarMsg) -> Option<Box> { .Some(Box { beans: 0 }) }
+    fn handle(mut me: Box, mut ctx: Context<Shelf, JarMsg, NoWork>, move msg: JarMsg) {
+        match move msg {
+            .Put { beans } => me.beans += beans,
+            other => Message.refuse(move other),
+        }
+    }
+    fn close(move me: Box) {}
+    fn save(me: Box) -> Option<str> { .Some("${me.beans}") }
+}
+
+fn two_boxes(rig: Rig, a: Shelf, b: Shelf) -> bool needs { std.tasks.Tasks, std.sys.Clock } {
+    provide { Rigged(rig) } {
+        run_saved<Box, Shelf, JarMsg, NoWork, bool>(Config { workers: 1 }, { team => no_helpers(team) }) { all =>
+            let first = try all.tell(a.clone(), .Put { beans: 1 })
+            let second = try all.tell(b.clone(), .Put { beans: 2 })
+            first.is_ok() && second.is_ok()
+        }
+    }
+}
+
+test "keys that look the same keep copies of their own" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let rig = rig_new(10, 0)
+        defer rig_release(move rig)
+        let a = Shelf { room: "attic, spot: left", spot: "top" }
+        let b = Shelf { room: "attic", spot: "left, spot: top" }
+        assert "$a" == "$b"
+        assert two_boxes(rig, a, b)
+        assert rig.clashes.load(.Acquire) == 0
+        assert (rig_kept(rig, Named.name(a)), rig_kept(rig, Named.name(b))) == (.Some("1"), .Some("2"))
+    }
+}

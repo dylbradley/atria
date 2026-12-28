@@ -45,6 +45,8 @@ pub linear struct Context<K, M, J> {
     /// Whether this handler asked for a save, and the messages to deliver once it is done.
     priv save: bool,
     priv saved: Vec<Pending>,
+    /// How many messages of [[Context.save_then]] are waiting.
+    priv promised: u64,
     /// Whether any handler ever read the time.
     priv looked: std.sync.Atomic<bool>,
     /// The timers and jobs of the actor being handled.
@@ -62,7 +64,7 @@ pub linear struct Context<K, M, J> {
 
 priv fn context_new<K, M: ?Discard + std.Storable, J>(limit: u64, worker: u64) -> Context<K, M, J> {
     Context {
-        worker, now: 0, owner: Owner { slot: 0, life: 0 }, stopping: false, overloaded: 0, saving: false, save: false, saved: [], looked: std.sync.Atomic.new(false), mine: [], limit, held: 0, next_seq: 0,
+        worker, now: 0, owner: Owner { slot: 0, life: 0 }, stopping: false, overloaded: 0, saving: false, save: false, saved: [], promised: 0, looked: std.sync.Atomic.new(false), mine: [], limit, held: 0, next_seq: 0,
         out: queue_new(), jobs: queue_new(), waiting: Vec.new_linear(), free: [],
         alarms: std.BinaryHeap.new(),
     }
@@ -124,13 +126,21 @@ pub fn Context.save<K, M: ?Discard + std.Storable, J>(mut ctx: Context<K, M, J>)
 
 /// Saves this actor as [[Context.save]] does, and delivers `msg` to it once that has worked. To promise
 /// a caller that something is saved, put its [[Reply]] in `msg` and answer then.
-/// Elsewhere than in [[run_saved]] nothing is saved, so `msg` is refused.
+///
+/// If the [[Store]] is so slow that [[Config]] `outbox` of these are waiting, `msg` is refused, though the
+/// actor is still saved. Elsewhere than in [[run_saved]] nothing is saved, so `msg` is refused too.
 pub fn Context.save_then<K, M: ?Discard + std.Storable + Message, J>(mut ctx: Context<K, M, J>, move msg: M) {
     if !ctx.saving {
         Message.refuse(move msg)
         return
     }
     ctx.save = true
+    if ctx.promised >= ctx.limit {
+        ctx.overloaded += 1
+        Message.refuse(move msg)
+        return
+    }
+    ctx.promised += 1
     // Due never: the save delivers it.
     let pending = context_wait(mut ctx, std.u64.MAX, .Some(move msg))
     ctx.saved.push(pending)
@@ -169,7 +179,9 @@ priv fn context_owner<K, M: ?Discard + std.Storable, J>(ctx: Context<K, M, J>, p
 priv fn context_take<K, M: ?Discard + std.Storable, J>(mut ctx: Context<K, M, J>, pending: Pending) -> Option<Waiting<M>> {
     if context_owner(ctx, pending).is_none() { return .None }
     ctx.free.push(pending.index)
-    std.mem.replace(mut ctx.waiting[pending.index], .None)
+    let taken = std.mem.replace(mut ctx.waiting[pending.index], .None)
+    if taken is .Some(w) { if w.at == std.u64.MAX { ctx.promised -= 1 } }
+    taken
 }
 
 priv fn waiting_refuse<M: ?Discard + std.Storable + Message>(move w: Waiting<M>) {
