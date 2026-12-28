@@ -549,12 +549,12 @@ test "promises to a store that is stuck are kept to a limit" {
     assert (refused, s.ctx.overloaded, s.ctx.promised) == (96, 96, 4)
     // The save under way, and then one with everything.
     assert queue_len(s.chores) == 1
-    shard_changed(mut s, 100, 1, true)
+    for p in shard_changed(mut s, 100, 1, true) { let _ = shard_ring(mut s, 100, p) }
     assert s.ctx.promised == 3
     let last: Chore<u64> = Chore.Erase { key: 0 }
     while queue_pop(mut s.chores) is .Some(chore) { last = chore }
     assert last is .Save { key: 1, text: "100" }
-    shard_changed(mut s, 101, 1, true)
+    for p in shard_changed(mut s, 101, 1, true) { let _ = shard_ring(mut s, 101, p) }
     assert s.ctx.promised == 0
     // Nor do those of actors that have stopped pile up.
     for i in 0..100 {

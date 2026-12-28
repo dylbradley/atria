@@ -323,3 +323,153 @@ test "a question for an actor whose time was up is told that no handler ran" (se
         assert got? == (1, Error.Unavailable)
     }
 }
+
+/// Notes down what it hears, in order.
+linear enum NoteMsg {
+    /// Sets A for 10 ms and B for 18, and takes 10 ms.
+    Begin,
+    /// Takes 10 ms, and sets C to go before B.
+    A,
+    B,
+    C,
+    /// Saves, and hears of it twice.
+    Save,
+    /// Takes 10 ms, and sets C for 2 ms.
+    First,
+    Second { since: u64 },
+    Read { reply: Reply<str> },
+}
+
+impl Message for NoteMsg {
+    fn refuse(move m: NoteMsg) {
+        match move m {
+            .Read { reply } => reply.refuse(),
+            .Second { since: _ } => (),
+            .Begin | .A | .B | .C | .Save | .First => (),
+        }
+    }
+}
+
+struct Notes { heard: str, first: u64 }
+
+impl Actor<u64, NoteMsg, NoWork> for Notes {
+    fn create(key: u64, first: NoteMsg) -> Option<Notes> { .Some(Notes { heard: "", first: 0 }) }
+    fn handle(mut me: Notes, mut ctx: Context<u64, NoteMsg, NoWork>, move msg: NoteMsg) {
+        match move msg {
+            .Begin => {
+                let _ = ctx.after(std.time.millis(10), .A)
+                let _ = ctx.after(std.time.millis(18), .B)
+                busy_ms(10)
+            }
+            .A => {
+                me.heard.push("A")
+                let _ = ctx.after(std.time.millis(2), .C)
+                busy_ms(10)
+            }
+            .B => me.heard.push("B"),
+            .C => me.heard.push("C"),
+            .Save => {
+                ctx.save_then(.First)
+                ctx.save_then(.Second { since: 0 })
+            }
+            .First => {
+                me.heard.push("1")
+                me.first = ctx.now()
+                let _ = ctx.after(std.time.millis(2), .C)
+                busy_ms(10)
+            }
+            .Second { since: _ } => me.heard.push(if ctx.now() - me.first == 10_000_000 { "2 after 10 ms" } else { "2" }),
+            .Read { reply } => { let _ = reply.send(me.heard.clone()) },
+        }
+    }
+    fn close(move me: Notes) {}
+    fn save(me: Notes) -> Option<str> { .Some(me.heard.clone()) }
+}
+
+fn note(step: u64, save: bool) -> Option<Event<u64, NoteMsg>> {
+    match step {
+        0 => .Some(Event.tell(1, "begin", if save { NoteMsg.Save } else { NoteMsg.Begin })),
+        1 => .Some(Event.ask(1, "read") { move reply => NoteMsg.Read { reply } }),
+        _ => .None,
+    }
+}
+
+test "a timer set while others fire still goes in its turn" (seed: u64) {
+    let r = explore<Notes, u64, NoteMsg, NoWork>(.{}, 1, { _, n => note(n, false) }, no_work) { s => s.all { _, a => !a.heard.contains("B") || a.heard == "ACB" } }
+    assert r.is_proved()
+    let got = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        run<Notes, u64, NoteMsg, Result<str, Error>>(Config { workers: 1 }) { all =>
+            try {
+                all.tell(1, .Begin)?
+                all.ask(1, std.time.millis(500)) { move reply => NoteMsg.Read { reply } }?
+            }
+        }
+    }
+    assert got == .Ok("ACB")
+}
+
+fn save_notes(rig: Rig) needs { std.tasks.Tasks, std.sys.Clock } {
+    provide { Rigged(rig) } {
+        run_saved<Notes, u64, NoteMsg, NoWork, ()>(Config { workers: 1 }, { team => no_helpers(team) }) { all =>
+            assert (try all.tell(1, .Save)).is_ok()
+            wait(50)
+        }
+    }
+}
+
+test "of two messages that waited for one save, the second lets due timers go first" (seed: u64) {
+    let rig = rig_new(0, 0)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { save_notes(rig) }
+    let kept = rig_kept(rig, "1")
+    rig_release(move rig)
+    assert kept == .Some("1C2 after 10 ms")
+}
+
+test "explore lets a timer go between two messages that waited for one save, and nothing else" {
+    let saved = Limits { saved: true }
+    let r = explore<Notes, u64, NoteMsg, NoWork>(saved, 1, { _, n => note(n, true) }, no_work) { s => s.all { _, a => a.heard != "1C2" } }
+    assert r.to_str() == "breaks after 4 steps:\n  1. begin\n  2. 1 is saved\n  3. a timer fires, 2 ms in\n  4. 1 hears about its save"
+    // Whoever reads hears all of it or nothing, though the timer may still be to come.
+    let whole = explore<Notes, u64, NoteMsg, NoWork>(saved, 1, { _, n => note(n, true) }, no_work) { s =>
+        let said = s.heard(0, 1) ?? ""
+        said == "" || said == "12" || said == "1C2" || said == "12C"
+    }
+    assert whole.is_proved()
+}
+
+/// Its key takes 10 ms to look up.
+linear enum FuseMsg { Light, Stop { reply: Reply<bool> }, Bang }
+
+impl Message for FuseMsg {
+    fn refuse(move m: FuseMsg) { match move m { .Stop { reply } => reply.refuse(), .Light | .Bang => () } }
+}
+
+@derive(Copy)
+struct Fuse { timer: Option<Pending> }
+
+impl Actor<SlowKey, FuseMsg, NoWork> for Fuse {
+    fn create(key: SlowKey, first: FuseMsg) -> Option<Fuse> { .Some(Fuse { timer: .None }) }
+    fn handle(mut me: Fuse, mut ctx: Context<SlowKey, FuseMsg, NoWork>, move msg: FuseMsg) {
+        match move msg {
+            .Light => me.timer = .Some(ctx.after(std.time.millis(15), .Bang)),
+            .Stop { reply } => {
+                let stopped = if me.timer is .Some(t) { ctx.cancel(t) } else { false }
+                let _ = reply.send(stopped)
+            }
+            .Bang => (),
+        }
+    }
+    fn close(move me: Fuse) {}
+}
+
+test "a timer that comes due while the actor is looked up still goes first" (seed: u64) {
+    let stopped = provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        run<Fuse, SlowKey, FuseMsg, Result<bool, Error>>(Config { workers: 1 }) { all =>
+            try {
+                all.tell(SlowKey { n: 1 }, .Light)?
+                all.ask(SlowKey { n: 1 }, std.time.millis(500)) { move reply => FuseMsg.Stop { reply } }?
+            }
+        }
+    }
+    assert stopped == .Ok(false)
+}

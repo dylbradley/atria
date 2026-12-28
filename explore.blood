@@ -141,8 +141,8 @@ pub fn Report.to_str(r: Report) -> str {
 /// - A client waiting for an answer stops waiting, now or just as the next timer or pause is due.
 /// - Actors' messages to each other arrive, in order between any two actors.
 /// - Jobs finish, with the result of `job`.
-/// - With [[Limits]] `saved`, a save finishes. With `crash`, the program dies and starts again. A save
-///   that was under way then may have made it or not.
+/// - With [[Limits]] `saved`, a save finishes, and the messages that waited for it are delivered. With
+///   `crash`, the program dies and starts again. A save that was under way then may have made it or not.
 /// - The next timer fires, or the next [[Event.pause]] ends. When several are due together, any may go
 ///   first, except that an actor's own timers fire oldest first.
 ///
@@ -150,11 +150,16 @@ pub fn Report.to_str(r: Report) -> str {
 ///
 /// The clock moves only when a timer fires, a pause ends or a client gives up just as one of those is
 /// due, so a rule about time needs a script with a pause long enough to break it. An actor never hears
-/// anything while a timer of its own is overdue, and [[run]] sees to the same. But here every timer is on
-/// time. On a busy worker one can fire late, so its handler reads a later time, and timers of two actors can
-/// fire in the other order. A message from a client is handled before that
-/// client's next event; for two that may cross, use two clients. An actor's message to itself may come after
-/// someone else's, as it can on a busy worker.
+/// anything while a timer of its own is overdue, and [[run]] sees to the same.
+///
+/// Handlers take no time here, messages arrive at once and every timer is on time. In [[run]] a message can
+/// be handled later than your script says, and so can a timer, and a timer set there is due that much
+/// later. So two timers set by different handlers can fire in an order that isn't tried, even when
+/// [[Report.is_proved]] is true. If that order matters, tell the story again with the pauses the other way
+/// round.
+///
+/// A message from a client is handled before that client's next event; for two that may cross, use two
+/// clients. An actor's message to itself may come after someone else's, as it can on a busy worker.
 ///
 /// Mailbox limits, a question that expires in line, a [[Store]] that fails and [[System]] itself aren't
 /// explored. Nor is [[Overloaded]]: an order in which one handler fills the outbox alone counts as cut
@@ -205,6 +210,7 @@ pub fn explore<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash
                     .Forget { slot } => world_forget(mut world, slot),
                     .Idle { slot } => world_idle(mut world, slot),
                     .Write { index } => world_write(mut world, index),
+                    .Promise { index } => world_keep(mut world, index),
                     .Crash { landed } => world_crash(mut world, landed),
                 }
                 world_collect(mut world)
@@ -243,7 +249,7 @@ pub fn explore<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash
 
 @derive(Copy) priv enum Ending { Finished, Cut, Broken }
 
-@derive(Copy) priv enum Step { Client { index: u64, gone: bool }, GiveUp { index: u64, late: bool }, Wire { index: u64 }, Job { index: u64 }, Timer { pending: Pending }, Forget { slot: u64 }, Idle { slot: u64 }, Write { index: u64 }, Crash { landed: u64 } }
+@derive(Copy) priv enum Step { Client { index: u64, gone: bool }, GiveUp { index: u64, late: bool }, Wire { index: u64 }, Job { index: u64 }, Timer { pending: Pending }, Forget { slot: u64 }, Idle { slot: u64 }, Write { index: u64 }, Promise { index: u64 }, Crash { landed: u64 } }
 
 /// Moves to the next untried order. Returns `false` when there is none.
 priv fn next_path(mut path: Vec<Choice>) -> bool {
@@ -260,6 +266,8 @@ priv fn next_path(mut path: Vec<Choice>) -> bool {
 /// A question whose caller is still waiting. `line` is where the story asks it.
 priv linear struct Question { client: u64, step: u64, line: u64, hears: std.sync.Channel<str> }
 
+@derive(Copy) priv struct Promised<K> { key: K, pending: Pending }
+
 /// One shard, and everything that is under way around it.
 priv linear struct World<K, A, M, J> {
     shard: Shard<K, A, M, J>,
@@ -268,6 +276,8 @@ priv linear struct World<K, A, M, J> {
     /// What is in the [[Store]], and what is on its way there.
     kept: Map<K, str>,
     writes: Vec<Chore<K>>,
+    /// Messages that waited for a save which has finished, still to be delivered.
+    promised: Vec<Promised<K>>,
     crashed: bool,
     /// What the [[Context]] of the shard that crashed knew.
     looked: bool,
@@ -289,7 +299,7 @@ priv linear struct World<K, A, M, J> {
 
 priv fn world_new<K, A: ?Discard, M: ?Discard + std.Storable, J>(limits: Limits) -> World<K, A, M, J> {
     World {
-        shard: world_shard(limits), now: 0, limits, kept: Map.new(), writes: [], crashed: false, looked: false, overloaded: false, ready: Vec.new_linear(), due: [], sent: [], busy: [], asked: Vec.new_linear(), answers: [],
+        shard: world_shard(limits), now: 0, limits, kept: Map.new(), writes: [], promised: [], crashed: false, looked: false, overloaded: false, ready: Vec.new_linear(), due: [], sent: [], busy: [], asked: Vec.new_linear(), answers: [],
         wires: Vec.new_linear(), senders: [], running: [], story: [],
     }
 }
@@ -358,13 +368,16 @@ priv fn world_collect<K: std.Clone, A: ?Discard, M: ?Discard + std.Storable, J>(
 /// Everything that could happen next.
 priv fn world_options<K: std.Eq + std.Hash, A: ?Discard, M: ?Discard + std.Storable + Message, J>(mut w: World<K, A, M, J>) -> Vec<Step> {
     let steps: Vec<Step> = []
+    // Nobody wants them any more if their actor stopped.
+    let i: u64 = 0
+    while i < w.promised.len() { if shard_wants(w.shard, w.promised[i].pending) { i += 1 } else { let _ = w.promised.try_remove(i) } }
     let soon = world_soon(mut w)
     let ready = w.ready.view_linear()
     for i in 0..ready.len() {
         let .Some(e) = ready[i] else { continue }
         match e.what {
-            .Tell { .. } => steps.push(.Client { index: i, gone: false }),
-            .Ask { .. } => {
+            .Tell { key, .. } => if !world_owes(w, key) { steps.push(.Client { index: i, gone: false }) },
+            .Ask { key, .. } => if !world_owes(w, key) {
                 steps.push(.Client { index: i, gone: false })
                 // The deadline can pass while the handler runs.
                 steps.push(.Client { index: i, gone: true })
@@ -382,10 +395,14 @@ priv fn world_options<K: std.Eq + std.Hash, A: ?Discard, M: ?Discard + std.Stora
         let first = true
         // By key, as an actor that stopped and the next one at its key share a worker.
         for j in 0..i { if w.senders[j] == w.senders[i] && wires[j].key == wires[i].key { first = false } }
-        if first { steps.push(.Wire { index: i }) }
+        if first && !world_owes(w, wires[i].key) { steps.push(.Wire { index: i }) }
     }
     // Nobody hears about a cancelled job, so when it finishes doesn't matter.
-    for i in 0..w.running.len() { if shard_wants(w.shard, w.running[i].pending) { steps.push(.Job { index: i }) } }
+    for i in 0..w.running.len() {
+        let .Some(owner) = context_owner(w.shard.ctx, w.running[i].pending) else { continue }
+        let .Some(slot) = w.shard.slots.view_linear()[owner.slot] else { continue }
+        if slot.life == owner.life && !world_owes(w, slot.key) { steps.push(.Job { index: i }) }
+    }
     if shard_next_alarm(mut w.shard) is .Some(at) { if at <= soon { add_timers(w.shard, at, mut steps) } }
     if w.limits.forget {
         for i in 0..w.shard.slots.len() {
@@ -396,7 +413,16 @@ priv fn world_options<K: std.Eq + std.Hash, A: ?Discard, M: ?Discard + std.Stora
             if w.limits.saved && w.limits.crash && !w.crashed && s.clean != .Some(s.version) { steps.push(.Idle { slot: i }) }
         }
     }
-    for i in 0..w.writes.len() { steps.push(.Write { index: i }) }
+    for i in 0..w.writes.len() {
+        let held = match w.writes[i] { .Load { key } | .Erase { key } => world_owes(w, key), .Save { key, text: _ } => world_owes(w, key) }
+        if !held { steps.push(.Write { index: i }) }
+    }
+    for i in 0..w.promised.len() {
+        // In the order they were asked for.
+        let first = true
+        for j in 0..i { if w.promised[j].key == w.promised[i].key { first = false } }
+        if first { steps.push(.Promise { index: i }) }
+    }
     // Dying before anything happened changes nothing anybody can see.
     if w.limits.crash && !w.crashed && w.story.len() > 0 {
         for landed in 0..(1 << std.num.min(w.writes.len(), MOST_WRITES)) { steps.push(.Crash { landed }) }
@@ -533,8 +559,23 @@ priv fn world_write<K: std.Eq + std.Hash + std.Clone + std.Storable + std.Show, 
     let erased = chore is .Erase { .. }
     let key = world_store(mut w, chore)
     w.story.push(if erased { "$key is erased from the store" } else { "$key is saved" })
-    shard_changed(mut w.shard, w.now, key, true)
+    let first = true
+    for pending in shard_changed(mut w.shard, w.now, key, true) {
+        // The first comes at once, as nothing its actor hears can come between. Then its timers may.
+        if first { let _ = shard_ring(mut w.shard, w.now, pending) } else { w.promised.push(Promised { key: key.clone(), pending }) }
+        first = false
+    }
 }
+
+/// Delivers a message that waited for a save, after the first one that did.
+priv fn world_keep<K: std.Eq + std.Hash + std.Clone + std.Storable + std.Show, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(mut w: World<K, A, M, J>, index: u64) {
+    let .Some(p) = w.promised.try_remove(index) else { return }
+    w.story.push("${p.key} hears about its save")
+    let _ = shard_ring(mut w.shard, w.now, p.pending)
+}
+
+/// Whether the actor at `key` still has messages to hear that waited for a save. Only its timers go before those.
+priv fn world_owes<K: std.Eq, A: ?Discard, M: ?Discard + std.Storable, J>(w: World<K, A, M, J>, key: K) -> bool { w.promised.any({ p => p.key == key }) }
 
 /// Loses everything but what was saved. The bits of `landed` say which saves made it.
 priv fn world_crash<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J: std.Storable>(mut w: World<K, A, M, J>, landed: u64) {
@@ -546,6 +587,7 @@ priv fn world_crash<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard
             let _ = world_store(mut w, under_way[i].clone())
         }
     }
+    w.promised = []
     w.story.push(if under_way.len() == 0 { "the program dies and starts again" } else { "the program dies and starts again, with $made of ${under_way.len()} saves made" })
     w.crashed = true
     // Callers first, so that nothing the actors do on their way out is heard.

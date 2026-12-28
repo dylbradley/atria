@@ -109,6 +109,9 @@ that by hand: put the value in a string, as above.
   `assert report.to_str() == ""` shows you why, or the story that broke the rule.
 - Add a pause to let time pass. A timer may fire at any point before a later event, unless a pause that ends
   sooner is still under way.
+- **Handlers take no time in `explore`, and timers are never late.** In a running system they can be. So if two timers
+  are set by different messages and it matters which fires first, `is_proved()` covers only the order your pauses
+  give. Write a second story with the pauses the other way round.
 - The number of orders grows fast. Three clients with two or three events each is plenty. `atria.Limits { steps: 16 }`
   allows longer stories than the usual 12.
 - An actor that uses `ctx.save_then` needs `atria.Limits { saved: true }`. Add `crash: true` to pull the plug.

@@ -196,17 +196,17 @@ priv fn shard_fire<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard 
     shard_ring(mut s, now, alarm.pending)
 }
 
-/// The first timer of `owner` that is due by `now`, among those set before the timer or job `before`.
-priv fn shard_due<K, A: ?Discard, M: ?Discard + std.Storable + Message, J>(mut s: Shard<K, A, M, J>, owner: Owner, now: u64, before: u64) -> Option<Pending> {
+/// The first timer of `owner` that is due before `now`, or just then if it was set before the timer or job
+/// `newer`.
+priv fn shard_due<K, A: ?Discard, M: ?Discard + std.Storable + Message, J>(mut s: Shard<K, A, M, J>, owner: Owner, now: u64, newer: u64) -> Option<Pending> {
     // Nearly always, nothing is due at all.
     if (shard_next_alarm(mut s) ?? std.u64.MAX) > now { return .None }
     let .Some(slot) = s.slots.view_linear()[owner.slot] else { return .None }
     if slot.life != owner.life { return .None }
     let first: Option<Alarm> = .None
     for p in slot.mine {
-        if p.seq >= before { continue }
         let .Some(w) = s.ctx.waiting.view_linear()[p.index] else { continue }
-        if w.seq != p.seq || w.timer.is_none() || w.at > now { continue }
+        if w.seq != p.seq || w.timer.is_none() || w.at > now || (w.at == now && p.seq >= newer) { continue }
         let sooner = match first { .Some(f) => (w.at, p.seq) < (f.at, f.pending.seq), .None => true }
         if sooner { first = .Some(Alarm { at: w.at, pending: p }) }
     }

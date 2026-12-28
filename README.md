@@ -292,7 +292,8 @@ breaks after 4 steps:
   still block on one. Don't. [tools/handlers.py](tools/handlers.py) finds the obvious cases. Run it in your
   own workspace.
 - **`explore` checks your handlers only**, and only what your script does. Full mailboxes and outboxes are
-  outside it, and its timers are never late. Its clock moves when a timer fires, when you add a pause, or
+  outside it. Handlers take no time in there and timers are never late, so if two timers are set by different
+  messages, it only tries the orders that your pauses allow. A busy program can do it the other way round. Its clock moves when a timer fires, when you add a pause, or
   when a caller gives up just as one of those is due. So a bug that needs an hour needs an hour's pause. The
   number of orders grows fast. Keep the stories short.
 
