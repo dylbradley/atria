@@ -421,6 +421,34 @@ test "cancelling ends it, even with a full house waiting for the store" (seed: u
     }
 }
 
+/// Fills `n` jars, all loaded and none saved, and then waits to be cancelled.
+fn hoarder(rig: Rig, n: u64) needs { std.tasks.Tasks, std.sys.Clock } {
+    let _ = shop<u64>(rig, Config { workers: 2, finish: std.time.millis(60_000) }) { jars =>
+        for i in 0..n { let _ = try jars.tell(i, .Put { beans: 1 }) }
+        std.sys.Clock.sleep(std.time.millis(5_000))
+        0
+    }
+}
+
+test "cancelling skips the last saves, and those still waiting their turn" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        // Cancelled once all are loaded, and while most of them still wait for that.
+        for early in [false, true] {
+            let rig = rig_new(20, 0)
+            defer rig_release(move rig)
+            let before = scope {
+                let task = fork { hoarder(rig, 100) }
+                wait(if early { 50 } else { 4_000 })
+                let before = rig_log(rig).len()
+                std.tasks.Task.cancel(move task)
+                before
+            }
+            // Only what was under way when it was cancelled is finished.
+            assert rig_log(rig).len() - before <= if early { 4 } else { 0 }
+        }
+    }
+}
+
 test "without a store, a promise to save is refused" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         let got = run_with<Jar, u64, JarMsg, u64, Result<u64, Error>>(.{}, { team => cooks(team) }) { jars =>

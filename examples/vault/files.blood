@@ -5,9 +5,11 @@ namespace vault
 /// Keeps each saved actor in a file of its own in `folder`, which is made if it isn't there. By the time it
 /// returns, a save or an erasure is on the disk, and the old file stays until the new one is complete.
 ///
-/// The files are named after the keys, so a key can't be longer than about 200 characters as `std.Show`
-/// writes it. Give each kind of actor a folder of its own. If the program is killed halfway through a save, a
-/// file with `.blood-tmp` in its name can stay behind. It is safe to delete.
+/// The files are named after the keys, as [[atria.Named]] writes them, and a name has to stay under about 200
+/// bytes. Small letters, digits, `-` and `_` take one each, capitals two, and anything else up to five.
+///
+/// Give each kind of actor a folder of its own. If the program is killed halfway through a save, a file with
+/// `.blood-tmp` in its name can stay behind. It is safe to delete.
 /// If the very first save has to survive a power cut, make the folder yourself beforehand.
 pub layer Files(folder: str): atria.Store needs { std.sys.Fs } {
     fn load(key: str) -> Option<str> fails { atria.StoreError } {

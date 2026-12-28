@@ -341,6 +341,9 @@ priv fn send_late<K: std.Portable, M: ?Discard + std.Portable + Message, J>(team
     }
 }
 
+/// Whether whoever started this task wants it to end.
+priv fn cancelled() -> bool needs { std.tasks.Tasks } { scope { std.tasks.scope_token().is_cancelled() } }
+
 /// Runs errands to the [[Store]], `at_once` at a time, until there can be no more.
 priv fn keep_all<K: std.Portable + Named, M: ?Discard + std.Portable + Message, J: std.Portable>(sys: System<K, M, J>, at_once: u64) needs { std.tasks.Tasks, Store } {
     scope {
@@ -350,8 +353,9 @@ priv fn keep_all<K: std.Portable + Named, M: ?Discard + std.Portable + Message, 
     }
 }
 
-priv fn keep<K: std.Portable + Named, M: ?Discard + std.Portable + Message, J: std.Portable>(sys: System<K, M, J>) needs { Store } {
-    loop {
+priv fn keep<K: std.Portable + Named, M: ?Discard + std.Portable + Message, J: std.Portable>(sys: System<K, M, J>) needs { std.tasks.Tasks, Store } {
+    // As in [[team_help]], what is still in line when we are cancelled stays undone.
+    while !cancelled() {
         let next = try sys.errands.recv()
         let .Ok(Errand { worker, chore }) = move next else { return }
         let done: Envelope<K, M> = match move chore {
@@ -577,7 +581,7 @@ priv linear struct Worker<K, A, M, J> {
 /// It never waits to send, so two workers with full mailboxes can't block each other.
 priv fn own<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + std.Clone + std.Storable + std.Portable, M: ?Discard + std.Storable + std.Portable + Message, J: std.Portable>(
     me: u64, config: Config, sys: System<K, M, J>,
-) needs { std.sys.Clock } {
+) needs { std.tasks.Tasks, std.sys.Clock } {
     let w: Worker<K, A, M, J> = worker_new(me, config, sys)
     let inbox = sys.team.inboxes.view_linear()[me]
     let late = sys.team.late.view_linear()[me]
@@ -628,7 +632,7 @@ priv fn own<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + 
             .Ok(e) => accept(mut w, sys, move e),
             .Err(.Timeout) => continue,
             .Err(.Closed) => {
-                if w.seated == 0 { break }
+                if w.seated == 0 || cancelled() { break }
                 w.closed = true
             }
         }
@@ -642,7 +646,7 @@ priv fn own<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash + 
     }
     // If we were cancelled, somebody may still be trying to get in.
     std.sync.Channel.close(inbox)
-    if sys.saving { put_away(mut w.shard, me, sys) }
+    if sys.saving && !cancelled() { put_away(mut w.shard, me, sys) }
     report(w, sys.dials)
     let _ = worker_close(move w)
 }

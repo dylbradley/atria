@@ -6,6 +6,7 @@ namespace atria
 ///
 /// ```blood
 /// let asked: atria.Questions<bool> = atria.Questions.new()
+/// defer atria.Questions.release(move asked)
 /// for kind in kinds {
 ///     let _ = asked.ask(bank, kind.clone(), std.time.millis(100)) { move reply => FridgeMsg.Take { pints: 1, reply } }?
 /// }
@@ -13,7 +14,6 @@ namespace atria
 ///     let .Some(answer) = asked.next() else { break }
 ///     let (number, said) = answer
 /// }
-/// atria.Questions.release(move asked)
 /// ```
 pub linear struct Questions<R> {
     priv heard: std.sync.Channel<Heard<R>>,
