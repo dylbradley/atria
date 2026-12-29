@@ -64,7 +64,8 @@ so that the test can't pass without checking anything.
 **A timer that is due goes first.** However busy the worker is, an actor hears nothing else while a timer of its
 own is overdue. So let the timer end things, and don't check the clock as well. "Overdue" goes by `ctx.now()`. If an
 actor's timers keep coming due while others fire, that clock stands still after a few, so that its messages get a
-turn. Such an actor can hear a message a little after a timer's real time.
+turn. It also stands still while an actor hears all the `ctx.save_then` messages that waited for one save. In both
+cases the actor can hear a message a little after a timer's real time.
 
 ## Try every order
 

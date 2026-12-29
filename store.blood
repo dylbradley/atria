@@ -110,18 +110,17 @@ priv fn shard_write<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard
     queue_push(mut s.chores, if move text is .Some(t) { Chore.Save { key: key.clone(), text: t } } else { Chore.Erase { key: key.clone() } })
 }
 
-/// The change under way at `key` is done, or failed and has to be tried again. Returns the messages that waited
-/// for it, to be delivered one by one with [[shard_ring]], and before anything else its actor hears but timers.
-priv fn shard_changed<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(mut s: Shard<K, A, M, J>, now: u64, key: K, ok: bool) -> Vec<Pending> {
+/// The change under way at `key` is done, or failed and has to be tried again.
+priv fn shard_changed<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(mut s: Shard<K, A, M, J>, now: u64, key: K, ok: bool) {
     let done = s.changes.remove(key)
-    let .Some(c) = move done else { return [] }
+    let .Some(c) = move done else { return }
     if !ok {
         s.failed += 1
         for p in c.then { c.waiting.push(p) }
         let next = c.next ?? c.doing
         s.changes.insert(key.clone(), Change { doing: next, owner: .None, version: 0, kept: false, waiting: [], next: .Some(next), then: c.waiting.clone() })
         s.again.push(Again { at: now + AGAIN_NS, key: key.clone() })
-        return []
+        return
     }
     // Whoever lives there now, which may be a new actor.
     if s.index.get_cloned(key) is .Some(at) {
@@ -134,7 +133,8 @@ priv fn shard_changed<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Disca
     }
     if c.next is .Some(want) { shard_write(mut s, key, want, c.then.clone()) }
     shard_watch(mut s, now, key)
-    if s.closing { [] } else { c.waiting.clone() }
+    if s.closing { return }
+    for p in c.waiting { let _ = shard_ring(mut s, now, p) }
 }
 
 /// Tries again what failed a while ago. Returns when to look again.

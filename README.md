@@ -279,8 +279,9 @@ breaks after 4 steps:
   code worries you, put it in a program of its own and have a helper talk to it. If you use `run_saved`,
   what was saved is still there when you start again.
 - **A slow handler blocks its neighbours**, the other actors on the same worker. Their messages wait, and so do
-  their timers. But once a timer is due, its actor hears nothing else first. Only an actor whose
-  timers hardly rest hears a message in between, so that it hears any at all.
+  their timers. But once a timer is due, its actor hears nothing else first. There are two exceptions. An
+  actor whose timers hardly rest does hear a message now and then. And all that waited for one save is heard in
+  one go.
 - **An `ask` [holds a thread](https://github.com/anomalyco/blood/issues/1881) until it's answered.** On most
   machines about 250 can wait at once. In a small container it can be far fewer. `atria.Questions` lets one
   thread wait for as many answers as you like, and ten thousand is in the tests. But then that one thread

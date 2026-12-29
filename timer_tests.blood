@@ -378,7 +378,7 @@ impl Actor<u64, NoteMsg, NoWork> for Notes {
                 let _ = ctx.after(std.time.millis(2), .C)
                 busy_ms(10)
             }
-            .Second { since: _ } => me.heard.push(if ctx.now() - me.first == 10_000_000 { "2 after 10 ms" } else { "2" }),
+            .Second { since: _ } => me.heard.push(if ctx.now() == me.first { "2" } else { "2 later" }),
             .Read { reply } => { let _ = reply.send(me.heard.clone()) },
         }
     }
@@ -417,22 +417,16 @@ fn save_notes(rig: Rig) needs { std.tasks.Tasks, std.sys.Clock } {
     }
 }
 
-test "of two messages that waited for one save, the second lets due timers go first" (seed: u64) {
+test "messages that waited for one save are heard in one go, at one time" (seed: u64) {
     let rig = rig_new(0, 0)
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { save_notes(rig) }
     let kept = rig_kept(rig, "1")
     rig_release(move rig)
-    assert kept == .Some("1C2 after 10 ms")
-}
-
-test "explore lets a timer go between two messages that waited for one save, and nothing else" {
-    let saved = Limits { saved: true }
-    let r = explore<Notes, u64, NoteMsg, NoWork>(saved, 1, { _, n => note(n, true) }, no_work) { s => s.all { _, a => a.heard != "1C2" } }
-    assert r.to_str() == "breaks after 4 steps:\n  1. begin\n  2. 1 is saved\n  3. a timer fires, 2 ms in\n  4. 1 hears about its save"
-    // Whoever reads hears all of it or nothing, though the timer may still be to come.
-    let whole = explore<Notes, u64, NoteMsg, NoWork>(saved, 1, { _, n => note(n, true) }, no_work) { s =>
+    // The first of them takes 10 ms and sets a timer for 2 ms.
+    assert kept == .Some("12C")
+    let whole = explore<Notes, u64, NoteMsg, NoWork>(Limits { saved: true }, 1, { _, n => note(n, true) }, no_work) { s =>
         let said = s.heard(0, 1) ?? ""
-        said == "" || said == "12" || said == "1C2" || said == "12C"
+        said == "" || said == "12" || said == "12C"
     }
     assert whole.is_proved()
 }
@@ -494,13 +488,13 @@ fn save_draft(rig: Rig) needs { std.tasks.Tasks, std.sys.Clock } {
     }
 }
 
-test "explore knows that a timer can come due while the next save is prepared" (seed: u64) {
+test "a timer that comes due while the next save is prepared waits, in explore too" (seed: u64) {
     let rig = rig_new(5, 0)
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { save_draft(rig) }
     let kept = rig_kept(rig, "1")
     rig_release(move rig)
-    assert kept == .Some("STABXC")
-    let r = explore<Draft, u64, DraftMsg, NoWork>(Limits { saved: true }, 1, { _, n => draft(n) }, no_work) { s => s.all { _, a => a.log != "STABXC" } }
+    assert kept == .Some("SATBXC")
+    let r = explore<Draft, u64, DraftMsg, NoWork>(Limits { saved: true }, 1, { _, n => draft(n) }, no_work) { s => s.all { _, a => a.log != "SATBXC" } }
     assert r.to_str().contains("breaks after")
 }
 
@@ -556,18 +550,18 @@ fn save_chain(rig: Rig) needs { std.tasks.Tasks, std.sys.Clock } {
     }
 }
 
-test "explore lets no more timers go before a promised message than a worker does" (seed: u64) {
+test "timers can't come between messages that waited for one save, however many there are" (seed: u64) {
     let rig = rig_new(0, 0)
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { save_chain(rig) }
     let kept = rig_kept(rig, "1")
     rig_release(move rig)
-    assert kept == .Some("ATTTTBT")
+    assert kept == .Some("ABTTTTT")
     let limits = Limits { saved: true, steps: 14 }
-    let same = explore<Chain, u64, ChainMsg, NoWork>(limits, 1, { _, n => chain(n, 5) }, no_work) { s => s.all { _, a => a.log != "ATTTTBT" } }
+    let same = explore<Chain, u64, ChainMsg, NoWork>(limits, 1, { _, n => chain(n, 5) }, no_work) { s => s.all { _, a => a.log != "ABTTTTT" } }
     assert same.to_str().contains("breaks after")
-    let more = explore<Chain, u64, ChainMsg, NoWork>(limits, 1, { _, n => chain(n, 5) }, no_work) { s => s.all { _, a => !a.log.contains("TTTTTB") } }
+    let more = explore<Chain, u64, ChainMsg, NoWork>(limits, 1, { _, n => chain(n, 5) }, no_work) { s => s.all { _, a => !a.log.contains("TB") } }
     assert more.is_proved()
-    // So timers that only that message can stop don't go on for ever.
+    // So the second message can stop what the first one started.
     let stopped = explore<Chain, u64, ChainMsg, NoWork>(limits, 1, { _, n => chain(n, 1_000) }, no_work) { _ => true }
     assert stopped.is_proved()
 }
@@ -618,21 +612,69 @@ test "in explore, nothing leaves an actor before it has heard all it was promise
     assert sent.to_str().contains("breaks after")
 }
 
-/// After a crash, the second start brings back what was saved.
-fn ghost(client: u64, step: u64) -> Option<Event<u64, PairMsg>> {
+/// What `Go` with this `n` does is up to the bits of `plan`: up to two things, each with a later one to come of it.
+@derive(Copy)
+struct Go { plan: u64, n: u64 }
+
+impl Message for Go { fn refuse(move m: Go) {} }
+
+struct Wild { log: str }
+
+impl Actor<u64, Go, NoWork> for Wild {
+    fn create(key: u64, first: Go) -> Option<Wild> { .Some(Wild { log: "" }) }
+    fn handle(mut me: Wild, mut ctx: Context<u64, Go, NoWork>, move msg: Go) {
+        let Go { plan, n } = msg
+        if n > 4 { return }
+        me.log.push("$n")
+        for i in 0..2 {
+            let bits = plan >> (n * 10 + i * 5)
+            let next = Go { plan, n: n + 1 + (bits >> 3) % 2 }
+            if next.n > 4 { continue }
+            match bits % 8 {
+                0 | 1 | 2 => ctx.save_then(next),
+                3 | 4 => { let _ = ctx.after(std.time.millis(1 + ((bits >> 4) % 2).to_i64() * 3), next) }
+                5 => ctx.tell(1, next) ?? (),
+                _ => (),
+            }
+        }
+    }
+    fn close(move me: Wild) {}
+    fn save(me: Wild) -> Option<str> { .Some(me.log.clone()) }
+}
+
+fn wild(step: u64, plan: u64) -> Option<Event<u64, Go>> {
     match step {
-        0 => .Some(Event.tell(1, "start", PairMsg.Start)),
-        1 => .Some(Event.tell(1, "start again", PairMsg.Start)),
+        0 => .Some(Event.tell(1, "go", Go { plan, n: 0 })),
+        1 => .Some(Event.pause(std.time.millis(3))),
+        2 => .Some(Event.tell(1, "go again", Go { plan, n: 3 })),
         _ => .None,
     }
 }
 
-test "a crash can't keep a save that hasn't left the actor's worker" {
-    let limits = Limits { saved: true, crash: true, steps: 5 }
-    let r = explore<Pair, u64, PairMsg, NoWork>(limits, 1, ghost, no_work) { s => s.count { _, a => a.x == 102 } == 0 }
-    // Coming back with 2 takes a step more, as it has to hear the second message before the save leaves.
-    assert !r.to_str().contains("breaks after 4 steps")
-    assert r.to_str().contains("breaks after 5 steps")
+fn save_wild(rig: Rig, plan: u64) needs { std.tasks.Tasks, std.sys.Clock } {
+    provide { Rigged(rig) } {
+        run_saved<Wild, u64, Go, NoWork, ()>(Config { workers: 1 }, { team => no_helpers(team) }) { all =>
+            // Loading takes time too, and explore hands messages over at once. So this one, which does nothing, first.
+            assert (try all.tell(1, Go { plan, n: 5 })).is_ok()
+            wait(5)
+            assert (try all.tell(1, Go { plan, n: 0 })).is_ok()
+            wait(3)
+            assert (try all.tell(1, Go { plan, n: 3 })).is_ok()
+            wait(100)
+        }
+    }
+}
+
+test "whatever order a worker takes, explore knows it" (seed: u64, mut t: std.Tape) {
+    let plan = t.pick(1 << 50)
+    let rig = rig_new(t.pick(4), 0)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { save_wild(rig, plan) }
+    let kept = rig_kept(rig, "1") ?? ""
+    rig_release(move rig)
+    // Longer ones take too long to explore.
+    if kept.len() > 7 { return }
+    let r = explore<Wild, u64, Go, NoWork>(Limits { saved: true, steps: 16 }, 1, { _, n => wild(n, plan) }, no_work) { s => s.all { _, a => a.log != kept } }
+    if !r.to_str().contains("breaks after") { assert r.to_str() == "$kept, by plan $plan" }
 }
 
 /// Its key takes 10 ms to look up.

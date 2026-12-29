@@ -695,7 +695,7 @@ priv fn put_away<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Ha
                 .Changed { key, ok } => {
                     // An older save may have been under way, with the last one still to come.
                     let last = match shard.changes.get_view(key) { .Some(c) => c.next.is_none(), .None => true }
-                    let _ = shard_changed(mut shard, std.sys.Clock.now(), key, ok)
+                    shard_changed(mut shard, std.sys.Clock.now(), key, ok)
                     if !ok && last && std.sys.Clock.now() >= deadline { let _ = shard.changes.remove(key) }
                     for i in 0..shard.again.len() { shard.again[i].at = std.num.min(shard.again[i].at, deadline) }
                 }
@@ -782,10 +782,10 @@ priv fn accept<A: ?Discard + std.Storable + Actor<K, M, J>, K: std.Eq + std.Hash
         .Changed { key, ok } => {
             w.got += 1
             let who = shard_who(w.shard, key)
-            for p in shard_changed(mut w.shard, std.sys.Clock.now(), key, ok) {
-                let now = catch_up(mut w.shard, who)
-                let _ = shard_ring(mut w.shard, now, p)
-            }
+            // All that waited for this save is handled as one, at one time, with no timer in between, as in
+            // [[explore]]. So the timers go before anything else is done about it.
+            let now = catch_up(mut w.shard, who)
+            shard_changed(mut w.shard, now, key, ok)
         }
         .Loaded { key, ok, text } => {
             w.got += 1
