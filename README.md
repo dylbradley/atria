@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/dylbradley/atria.svg)](https://bloodpkg.org/pkg/dylbradley/atria/)
+
 <p align="center">
   <a href="examples/art"><img src="docs/heart.svg" alt="A beating heart beside the word atria, both made of blood vessels"></a>
 </p>
