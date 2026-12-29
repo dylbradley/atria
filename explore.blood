@@ -269,6 +269,10 @@ priv linear struct Question { client: u64, step: u64, line: u64, hears: std.sync
 
 @derive(Copy) priv struct Promised<K> { key: K, pending: Pending }
 
+/// The timers that go before the next message the actor at `key` was promised, as [[catch_up]] counts them: how
+/// many of those set since `first` did, and from which one on they have to wait.
+@derive(Copy) priv struct Turn<K> { key: K, first: u64, extra: u64, newer: u64 }
+
 /// Who sent a message to another actor. It is `held` until the sender has heard all it was promised, as a
 /// worker sends nothing on before that.
 @derive(Copy) priv struct Sender<K> { key: K, held: bool }
@@ -283,6 +287,8 @@ priv linear struct World<K, A, M, J> {
     writes: Vec<Chore<K>>,
     /// Messages that waited for a save which has finished, still to be delivered.
     promised: Vec<Promised<K>>,
+    /// One for each key in there.
+    turns: Vec<Turn<K>>,
     crashed: bool,
     /// What the [[Context]] of the shard that crashed knew.
     looked: bool,
@@ -304,7 +310,7 @@ priv linear struct World<K, A, M, J> {
 
 priv fn world_new<K, A: ?Discard, M: ?Discard + std.Storable, J>(limits: Limits) -> World<K, A, M, J> {
     World {
-        shard: world_shard(limits), now: 0, limits, kept: Map.new(), writes: [], promised: [], crashed: false, looked: false, overloaded: false, ready: Vec.new_linear(), due: [], sent: [], busy: [], asked: Vec.new_linear(), answers: [],
+        shard: world_shard(limits), now: 0, limits, kept: Map.new(), writes: [], promised: [], turns: [], crashed: false, looked: false, overloaded: false, ready: Vec.new_linear(), due: [], sent: [], busy: [], asked: Vec.new_linear(), answers: [],
         wires: Vec.new_linear(), senders: [], running: [], story: [],
     }
 }
@@ -409,7 +415,7 @@ priv fn world_options<K: std.Eq + std.Hash, A: ?Discard, M: ?Discard + std.Stora
         let .Some(slot) = w.shard.slots.view_linear()[owner.slot] else { continue }
         if slot.life == owner.life && !world_owes(w, slot.key) { steps.push(.Job { index: i }) }
     }
-    if shard_next_alarm(mut w.shard) is .Some(at) { if at <= soon { add_timers(w.shard, at, mut steps) } }
+    if shard_next_alarm(mut w.shard) is .Some(at) { if at <= soon { add_timers(w, at, mut steps) } }
     if w.limits.forget {
         for i in 0..w.shard.slots.len() {
             let .Some(s) = w.shard.slots.view_linear()[i] else { continue }
@@ -444,18 +450,20 @@ priv const MOST_WRITES: u64 = 8
 
 /// The timers due at `at`. Actors on different workers may be woken in either order, but one actor's
 /// timers fire oldest first.
-priv fn add_timers<K, A: ?Discard, M: ?Discard + std.Storable, J>(s: Shard<K, A, M, J>, at: u64, mut steps: Vec<Step>) {
-    let waiting = s.ctx.waiting.view_linear()
+priv fn add_timers<K: std.Eq, A: ?Discard, M: ?Discard + std.Storable, J>(all: World<K, A, M, J>, at: u64, mut steps: Vec<Step>) {
+    let waiting = all.shard.ctx.waiting.view_linear()
     for i in 0..waiting.len() {
         let .Some(w) = waiting[i] else { continue }
-        if w.at != at || w.timer.is_none() || !shard_alive(s, w.owner) { continue }
+        if w.at != at || w.timer.is_none() || !shard_alive(all.shard, w.owner) { continue }
+        // Its actor's next message goes first.
+        if world_turn_of(all, w.owner) is .Some(t) { if w.seq >= all.turns[t].newer { continue } }
         let first = true
         for other in waiting {
             if other is .Some(o) {
                 if o.owner == w.owner && o.at == at && o.timer.is_some() && o.seq < w.seq { first = false }
             }
         }
-        if first { steps.push(.Timer { pending: Pending { worker: s.ctx.worker, index: i, seq: w.seq } }) }
+        if first { steps.push(.Timer { pending: Pending { worker: all.shard.ctx.worker, index: i, seq: w.seq } }) }
     }
 }
 
@@ -575,6 +583,7 @@ priv fn world_write<K: std.Eq + std.Hash + std.Clone + std.Storable + std.Show, 
         if first { let _ = shard_ring(mut w.shard, w.now, pending) } else { w.promised.push(Promised { key: key.clone(), pending }) }
         first = false
     }
+    world_turn(mut w, key)
 }
 
 /// Delivers a message that waited for a save and didn't come with it.
@@ -582,6 +591,22 @@ priv fn world_keep<K: std.Eq + std.Hash + std.Clone + std.Storable + std.Show, A
     let .Some(p) = w.promised.try_remove(index) else { return }
     w.story.push("${p.key} hears about its save")
     let _ = shard_ring(mut w.shard, w.now, p.pending)
+    world_turn(mut w, p.key)
+}
+
+/// Starts counting the timers that go before the next message `key` was promised, if there is one.
+priv fn world_turn<K: std.Eq + std.Clone, A: ?Discard, M: ?Discard + std.Storable, J>(mut w: World<K, A, M, J>, key: K) {
+    let i: u64 = 0
+    while i < w.turns.len() { if w.turns[i].key == key { let _ = w.turns.try_remove(i) } else { i += 1 } }
+    if world_owes(w, key) { w.turns.push(Turn { key: key.clone(), first: w.shard.ctx.next_seq, extra: 0, newer: std.u64.MAX }) }
+}
+
+/// Where in `turns` that of `owner` is, if it was promised a message.
+priv fn world_turn_of<K: std.Eq, A: ?Discard, M: ?Discard + std.Storable, J>(w: World<K, A, M, J>, owner: Owner) -> Option<u64> {
+    let .Some(slot) = w.shard.slots.view_linear()[owner.slot] else { return .None }
+    if slot.life != owner.life || !world_owes(w, slot.key) { return .None }
+    for i in 0..w.turns.len() { if w.turns[i].key == slot.key { return .Some(i) } }
+    .None
 }
 
 /// Whether the actor at `key` still has messages to hear that waited for a save. Only its timers go before those.
@@ -598,6 +623,7 @@ priv fn world_crash<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard
         }
     }
     w.promised = []
+    w.turns = []
     w.story.push(if under_way.len() == 0 { "the program dies and starts again" } else { "the program dies and starts again, with $made of ${under_way.len()} saves made" })
     w.crashed = true
     // Callers first, so that nothing the actors do on their way out is heard.
@@ -625,6 +651,14 @@ priv fn world_finish<K: std.Eq + std.Hash + std.Clone + std.Storable + std.Show,
 priv fn world_ring<K: std.Eq + std.Hash + std.Clone + std.Storable, A: ?Discard + std.Storable + Actor<K, M, J>, M: ?Discard + std.Storable + Message, J>(mut w: World<K, A, M, J>, pending: Pending) {
     w.now = std.num.max(shard_next_alarm(mut w.shard) ?? w.now, w.now)
     w.story.push("a timer fires, ${w.now / 1_000_000} ms in")
+    if context_owner(w.shard.ctx, pending) is .Some(owner) {
+        if world_turn_of(w, owner) is .Some(t) {
+            if pending.seq >= w.turns[t].first && w.turns[t].extra < EXTRA {
+                w.turns[t].extra += 1
+                if w.turns[t].extra == EXTRA { w.turns[t].newer = w.shard.ctx.next_seq }
+            }
+        }
+    }
     let _ = shard_ring(mut w.shard, w.now, pending)
 }
 

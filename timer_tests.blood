@@ -504,6 +504,74 @@ test "explore knows that a timer can come due while the next save is prepared" (
     assert r.to_str().contains("breaks after")
 }
 
+/// `First` and `Last` wait for one save. `First` starts timers that each set the next, until `ticks` of them fired
+/// or `Last` stops them.
+@derive(Copy)
+enum ChainMsg { Start { ticks: u64 }, First, Last, Tick }
+
+impl Message for ChainMsg { fn refuse(move m: ChainMsg) {} }
+
+struct Chain { log: str, ticks: u64, next: Option<Pending> }
+
+impl Actor<u64, ChainMsg, NoWork> for Chain {
+    fn create(key: u64, first: ChainMsg) -> Option<Chain> { .Some(Chain { log: "", ticks: 0, next: .None }) }
+    fn handle(mut me: Chain, mut ctx: Context<u64, ChainMsg, NoWork>, move msg: ChainMsg) {
+        match move msg {
+            .Start { ticks } => {
+                me.ticks = ticks
+                ctx.save_then(.First)
+                ctx.save_then(.Last)
+            }
+            .First => {
+                me.log.push("A")
+                me.next = .Some(ctx.after(std.time.millis(1), .Tick))
+                busy_ms(10)
+            }
+            .Tick => {
+                me.log.push("T")
+                me.ticks -= 1
+                me.next = if me.ticks > 0 { .Some(ctx.after(std.time.millis(1), .Tick)) } else { .None }
+                busy_ms(10)
+            }
+            .Last => {
+                me.log.push("B")
+                if me.ticks > 10 { if me.next is .Some(p) { let _ = ctx.cancel(p) } }
+            }
+        }
+    }
+    fn close(move me: Chain) {}
+    fn save(me: Chain) -> Option<str> { .Some(me.log.clone()) }
+}
+
+fn chain(step: u64, ticks: u64) -> Option<Event<u64, ChainMsg>> {
+    if step == 0 { .Some(Event.tell(1, "start", ChainMsg.Start { ticks })) } else { .None }
+}
+
+fn save_chain(rig: Rig) needs { std.tasks.Tasks, std.sys.Clock } {
+    provide { Rigged(rig) } {
+        run_saved<Chain, u64, ChainMsg, NoWork, ()>(Config { workers: 1 }, { team => no_helpers(team) }) { all =>
+            assert (try all.tell(1, .Start { ticks: 5 })).is_ok()
+            wait(200)
+        }
+    }
+}
+
+test "explore lets no more timers go before a promised message than a worker does" (seed: u64) {
+    let rig = rig_new(0, 0)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { save_chain(rig) }
+    let kept = rig_kept(rig, "1")
+    rig_release(move rig)
+    assert kept == .Some("ATTTTBT")
+    let limits = Limits { saved: true, steps: 14 }
+    let same = explore<Chain, u64, ChainMsg, NoWork>(limits, 1, { _, n => chain(n, 5) }, no_work) { s => s.all { _, a => a.log != "ATTTTBT" } }
+    assert same.to_str().contains("breaks after")
+    let more = explore<Chain, u64, ChainMsg, NoWork>(limits, 1, { _, n => chain(n, 5) }, no_work) { s => s.all { _, a => !a.log.contains("TTTTTB") } }
+    assert more.is_proved()
+    // So timers that only that message can stop don't go on for ever.
+    let stopped = explore<Chain, u64, ChainMsg, NoWork>(limits, 1, { _, n => chain(n, 1_000) }, no_work) { _ => true }
+    assert stopped.is_proved()
+}
+
 /// Two messages wait for one save. The first asks for another save and tells actor 2.
 @derive(Copy)
 enum PairMsg { Start, First, Second, News }
