@@ -142,8 +142,8 @@ pub fn Report.to_str(r: Report) -> str {
 /// - Actors' messages to each other arrive, in order between any two actors.
 /// - Jobs finish, with the result of `job`.
 /// - With [[Limits]] `saved`, a save finishes, and all messages that waited for it are delivered in one
-///   step. With `crash`, the program dies and starts again. A save that was under way then may have made
-///   it or not.
+///   step, or refused from where one stops the actor. With `crash`, the program dies and starts again. A
+///   save that was under way then may have made it or not.
 /// - The next timer fires, or the next [[Event.pause]] ends. When several are due together, any may go
 ///   first, except that an actor's own timers fire oldest first.
 ///
@@ -161,7 +161,8 @@ pub fn Report.to_str(r: Report) -> str {
 /// order doesn't matter, or test it in [[run]] with one that is slow.
 ///
 /// A message from a client is handled before that client's next event; for two that may cross, use two
-/// clients. An actor's message to itself may come after someone else's, as it can on a busy worker.
+/// clients. An actor's message to itself may come after someone else's, or after a save that it asked for at the
+/// same time, as it can on a busy worker.
 ///
 /// Mailbox limits, a question that expires in line, a [[Store]] that fails and [[System]] itself aren't
 /// explored. Nor is [[Overloaded]]: an order in which one handler fills the outbox alone counts as cut

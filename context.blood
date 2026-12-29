@@ -71,9 +71,12 @@ priv fn context_new<K, M: ?Discard + std.Storable, J>(limit: u64, worker: u64) -
 }
 
 /// The time this message is being handled, in nanoseconds from an arbitrary fixed point. No timer of this
-/// actor was due before it and is still to come. To keep that true for an actor whose timers keep coming due
-/// while others fire, its clock stands still after a few of those, until it has heard its next message. So
-/// this can be behind. It also stands still while an actor hears all that waited for one save.
+/// actor was due before it and is still to come, unless this message is a timer's own: when several are
+/// overdue they fire one by one, so the first can find the time of the next one past.
+///
+/// To keep that true for an actor whose timers keep coming due while others fire, its clock stands still after
+/// a few of those, until it has heard its next message. So this can be behind. It also stands still while an
+/// actor hears all that waited for one save.
 pub fn Context.now<K, M: ?Discard + std.Storable, J>(ctx: Context<K, M, J>) -> u64 {
     ctx.looked.store(true, .Relaxed)
     ctx.now
@@ -93,8 +96,10 @@ pub fn Context.tell<K, M: ?Discard + std.Storable + Message, J>(mut ctx: Context
 /// Sends `msg` to this actor after `delay`, unless it is cancelled or the actor stops first.
 ///
 /// On a busy worker it can come later, but still before anything else this actor hears once the time is up.
-/// So what a timer ends is over by then, and no handler has to check the clock for it. "Up" goes by
-/// [[Context.now]], which can be behind for an actor whose timers hardly rest, or one that is hearing from [[Context.save_then]].
+/// So what a timer ends is over by then, and no handler has to check the clock for it, but that of another
+/// timer: those that are overdue fire in the order they were due, and this one may be next. "Up" goes by
+/// [[Context.now]], which can be behind for an actor whose timers hardly rest, or one that is hearing from
+/// [[Context.save_then]].
 pub fn Context.after<K, M: ?Discard + std.Storable + Message, J>(mut ctx: Context<K, M, J>, delay: std.time.Duration, move msg: M) -> Pending {
     let at = ctx.now + std.num.max(delay.ns, 0).to_u64()
     let pending = context_wait(mut ctx, at, .Some(move msg))
@@ -135,7 +140,8 @@ pub fn Context.save<K, M: ?Discard + std.Storable, J>(mut ctx: Context<K, M, J>)
 /// a caller that something is saved, put its [[Reply]] in `msg` and answer then.
 ///
 /// Messages that waited for the same save come one right after the other, all at the same [[Context.now]].
-/// Nothing goes in between, not even a timer that comes due meanwhile.
+/// Nothing goes in between, not even a timer that comes due meanwhile. If one of them stops the actor, the rest
+/// are refused.
 ///
 /// If the [[Store]] is so slow that [[Config]] `outbox` of these are waiting, `msg` is refused, though the
 /// actor is still saved. Elsewhere than in [[run_saved]] nothing is saved, so `msg` is refused too.

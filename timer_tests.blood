@@ -677,6 +677,55 @@ test "whatever order a worker takes, explore knows it" (seed: u64, mut t: std.Ta
     if !r.to_str().contains("breaks after") { assert r.to_str() == "$kept, by plan $plan" }
 }
 
+/// `Both` asks for a save and sends itself a message. `Crowd` sends a lot of messages that take 10 ms each.
+@derive(Copy)
+enum RaceMsg { Crowd, Noise, Both, Saved, Told }
+
+impl Message for RaceMsg { fn refuse(move m: RaceMsg) {} }
+
+struct Race { log: str }
+
+impl Actor<u64, RaceMsg, NoWork> for Race {
+    fn create(key: u64, first: RaceMsg) -> Option<Race> { .Some(Race { log: "" }) }
+    fn handle(mut me: Race, mut ctx: Context<u64, RaceMsg, NoWork>, move msg: RaceMsg) {
+        match move msg {
+            .Crowd => for _ in 0..400 { ctx.tell(2, .Noise) ?? () },
+            .Noise => busy_ms(10),
+            .Both => {
+                ctx.save_then(.Saved)
+                ctx.tell(1, .Told) ?? ()
+            }
+            .Saved => me.log.push("S"),
+            .Told => me.log.push("T"),
+        }
+    }
+    fn close(move me: Race) {}
+    fn save(me: Race) -> Option<str> { .Some(me.log.clone()) }
+}
+
+fn save_race(rig: Rig, crowd: bool) needs { std.tasks.Tasks, std.sys.Clock } {
+    provide { Rigged(rig) } {
+        run_saved<Race, u64, RaceMsg, NoWork, ()>(Config { workers: 1 }, { team => no_helpers(team) }) { all =>
+            // So that both are there.
+            for key in 1..3 { assert (try all.tell(key, .Noise)).is_ok() }
+            wait(50)
+            if crowd { assert (try all.tell(2, .Crowd)).is_ok() }
+            assert (try all.tell(1, .Both)).is_ok()
+            wait(6_000)
+        }
+    }
+}
+
+test "a save can overtake an actor's message to itself when the worker is busy, so explore tries that" (seed: u64) {
+    for crowd in [false, true] {
+        let rig = rig_new(0, 0)
+        provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { save_race(rig, crowd) }
+        let kept = rig_kept(rig, "1")
+        rig_release(move rig)
+        assert kept == .Some(if crowd { "ST" } else { "TS" })
+    }
+}
+
 /// Its key takes 10 ms to look up.
 linear enum FuseMsg { Light, Stop { reply: Reply<bool> }, Bang }
 
