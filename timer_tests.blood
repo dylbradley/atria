@@ -726,6 +726,61 @@ test "a save can overtake an actor's message to itself when the worker is busy, 
     }
 }
 
+/// `SetA` and `SetB` each set a timer for 10 ms. `A` sends the actor `X`.
+@derive(Copy)
+enum TwinMsg { SetA, SetB, A, B, X }
+
+impl Message for TwinMsg { fn refuse(move m: TwinMsg) {} }
+
+struct Twins { log: str }
+
+impl Actor<u64, TwinMsg, NoWork> for Twins {
+    fn create(key: u64, first: TwinMsg) -> Option<Twins> { .Some(Twins { log: "" }) }
+    fn handle(mut me: Twins, mut ctx: Context<u64, TwinMsg, NoWork>, move msg: TwinMsg) {
+        match move msg {
+            .SetA => { let _ = ctx.after(std.time.millis(10), .A) }
+            .SetB => { let _ = ctx.after(std.time.millis(10), .B) }
+            .A => {
+                me.log.push("A")
+                ctx.tell(1, .X) ?? ()
+            }
+            .B => me.log.push("B"),
+            .X => me.log.push("X"),
+        }
+    }
+    fn close(move me: Twins) {}
+    fn save(me: Twins) -> Option<str> { .Some(me.log.clone()) }
+}
+
+fn twins(step: u64) -> Option<Event<u64, TwinMsg>> {
+    match step {
+        0 => .Some(Event.tell(1, "set A", TwinMsg.SetA)),
+        1 => .Some(Event.tell(1, "set B", TwinMsg.SetB)),
+        _ => .None,
+    }
+}
+
+fn save_twins(rig: Rig, apart: i64) needs { std.tasks.Tasks, std.sys.Clock } {
+    provide { Rigged(rig) } {
+        run_saved<Twins, u64, TwinMsg, NoWork, ()>(Config { workers: 1 }, { team => no_helpers(team) }) { all =>
+            assert (try all.tell(1, .SetA)).is_ok()
+            wait(apart)
+            assert (try all.tell(1, .SetB)).is_ok()
+            wait(50)
+        }
+    }
+}
+
+test "timers that explore sees due together can be a moment apart, so it lets a message come between" (seed: u64) {
+    let rig = rig_new(0, 0)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } { save_twins(rig, 1) }
+    let kept = rig_kept(rig, "1")
+    rig_release(move rig)
+    assert kept == .Some("AXB")
+    let r = explore<Twins, u64, TwinMsg, NoWork>(.{}, 1, { _, n => twins(n) }, no_work) { s => s.all { _, a => a.log != "AXB" } }
+    assert r.to_str().contains("breaks after")
+}
+
 /// Its key takes 10 ms to look up.
 linear enum FuseMsg { Light, Stop { reply: Reply<bool> }, Bang }
 

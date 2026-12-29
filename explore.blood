@@ -138,14 +138,16 @@ pub fn Report.to_str(r: Report) -> str {
 /// Tries every order in which these things can happen, on the handlers you ship:
 ///
 /// - Each of `clients` goes through its events, `script(client, step)`, from step 0 until `.None`.
-/// - A client waiting for an answer stops waiting, now or just as the next timer or pause is due.
+/// - A client waiting for an answer stops waiting, now or just as the next timer or pause is due. For a moment
+///   in between, let another client pause until then.
 /// - Actors' messages to each other arrive, in order between any two actors.
 /// - Jobs finish, with the result of `job`.
 /// - With [[Limits]] `saved`, a save finishes, and all messages that waited for it are delivered in one
 ///   step, or refused from where one stops the actor. With `crash`, the program dies and starts again. A
 ///   save that was under way then may have made it or not.
 /// - The next timer fires, or the next [[Event.pause]] ends. When several are due together, any may go
-///   first, except that an actor's own timers fire oldest first.
+///   first, except that an actor's own timers fire oldest first. Messages may come between those too, as what
+///   is one moment here can be two in [[run]]. Only if one handler set both timers is that more than can happen.
 ///
 /// `rule` must hold after each step. It sees the actors and what callers have heard.
 ///

@@ -108,8 +108,9 @@ that by hand: put the value in a string, as above.
 | `now.count { key, actor => .. }` | How many actors it's true of |
 
 - The rule has to hold after **every** step, not only at the end.
-- Callers can stop waiting at any moment, and `explore` tries that too. That's what `reply.send` returning
-  `false` is for: nobody heard, so usually nothing should change.
+- Callers can stop waiting at any moment. `explore` tries that between any two steps, and just as the next timer or
+  pause is due. If a time in between matters, give another client a pause that ends then. That's what `reply.send`
+  returning `false` is for: nobody heard, so usually nothing should change.
 - `is_proved()` is false if the search was cut short, or if a handler read `ctx.now()` and no time ever passed.
   `assert report.to_str() == ""` shows you why, or the story that broke the rule.
 - Add a pause to let time pass. A timer may fire at any point before a later event, unless a pause that ends
@@ -118,6 +119,8 @@ that by hand: put the value in a string, as above.
   are set by different messages and it matters which fires first, `is_proved()` covers only the order your pauses
   give. Write a second story with the pauses the other way round. If a timer sets one of them, no pause can make it
   late: write handlers for which the order doesn't matter, or test a slow one in a running system.
+- Two timers of one actor that are due at the same moment can have a message in between. If the same handler set
+  both, that's one order too many: a running system fires them one after the other.
 - The number of orders grows fast. Three clients with two or three events each is plenty. `atria.Limits { steps: 16 }`
   allows longer stories than the usual 12.
 - An actor that uses `ctx.save_then` needs `atria.Limits { saved: true }`. Add `crash: true` to pull the plug.
