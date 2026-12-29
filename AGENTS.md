@@ -3,6 +3,9 @@
 For AI agents, and anybody else in a hurry. The [README](README.md) says what atria is for. This says how to
 start it, test it and not get caught out. Changing atria itself? Skip to [the end](#changing-atria-itself).
 
+This page is for releases after v0.3.0. That one doesn't bring the examples, and there an actor can hear a message
+while a timer of its own is overdue.
+
 In your own package, `blood pkg info atria` prints where atria is (`cached:`). This file, the README and
 `examples/` are all in there. `blood map atria --docs` lists every function with a line about each.
 
@@ -119,8 +122,9 @@ that by hand: put the value in a string, as above.
   are set by different messages and it matters which fires first, `is_proved()` covers only the order your pauses
   give. Write a second story with the pauses the other way round. If a timer sets one of them, no pause can make it
   late: write handlers for which the order doesn't matter, or test a slow one in a running system.
-- Two timers of one actor that are due at the same moment can have a message in between. If the same handler set
-  both, that's one order too many: a running system fires them one after the other.
+- Two timers of one actor that are due at the same moment can have a message in between, as in a running system
+  there may be a moment between the two. Sometimes there can't be, as when one handler set both. Then that's one
+  order too many.
 - The number of orders grows fast. Three clients with two or three events each is plenty. `atria.Limits { steps: 16 }`
   allows longer stories than the usual 12.
 - An actor that uses `ctx.save_then` needs `atria.Limits { saved: true }`. Add `crash: true` to pull the plug.
@@ -132,7 +136,7 @@ Every message ends up in one of two places: a handler, or `Message.refuse`. Pass
 `reply.refuse()`, so that the caller hears at once.
 
 It's refused if the mailbox is full, `create` returns `.None`, the saved copy can't be loaded, the caller stopped
-waiting while it was still in line, or the system stops. So is the message of a timer or job that was cancelled
+waiting before a handler had it, or the system stops. So is the message of a timer or job that was cancelled
 or whose actor stopped.
 
 ```blood
@@ -148,7 +152,7 @@ test "a door nobody ever opened can't be looked at" (seed: u64) {
 | --- | --- | --- |
 | `Full` | No room in the mailbox | No |
 | `Unavailable` | No actor for it, or the system is stopping | No |
-| `Expired` | Time ran out while it was still in line | No |
+| `Expired` | Time ran out before a handler had it | No |
 | `Timeout` | Time ran out after a handler had it | Maybe, so be careful with asking again |
 | `Refused` | A handler had it and called `reply.refuse()` | Yes |
 

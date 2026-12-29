@@ -60,7 +60,7 @@ pub enum Error {
     /// The system is stopping, [[Actor.create]] returned `.None`, the actor's saved copy couldn't be read,
     /// or the caller was cancelled while the message was still queued. It will never be handled.
     Unavailable,
-    /// The deadline passed while the message was still queued. It will never be handled.
+    /// The deadline passed before a handler took the message. It will never be handled.
     Expired,
     /// The deadline passed, or the caller was cancelled, after the handler took the message. It may have
     /// changed the actor.

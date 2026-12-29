@@ -9,7 +9,7 @@
 | [web](web/web.blood) | A chat you can open in a browser |
 | [art](art/main.blood) | The heart, drawn by 10,449 actors |
 
-These are to read and copy from. They come with atria when you install it, but Blood won't build them there. To
+These are to read and copy from. They come with every release after v0.3.0, but Blood won't build them there. To
 run one, clone the repository and name it, such as `blood run --release door.main`.
 
 Working on atria? Edit the ones in `programs/` instead, then run `tools/examples.sh`.

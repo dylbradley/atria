@@ -84,8 +84,9 @@ blood pkg add https://github.com/dylbradley/atria --tag v0.3.0 --caps Clock --ca
 Blood packages have to ask for what they touch. atria wants the clock, for deadlines and timers, and the
 scheduler, for its workers. That's all it gets.
 
-The [examples](examples) come with it. So does [a page for AI agents](AGENTS.md), on starting a system and testing
-it. `blood pkg info atria` says where they are.
+Every release after v0.3.0 brings the [examples](examples) along, and [a page for AI agents](AGENTS.md) on
+starting a system and testing it. `blood pkg info atria` says where they are. In v0.3.0 itself, an actor can still
+hear a message while a timer of its own is overdue.
 
 ## What the compiler won't let you do
 

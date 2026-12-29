@@ -147,7 +147,8 @@ pub fn Report.to_str(r: Report) -> str {
 ///   save that was under way then may have made it or not.
 /// - The next timer fires, or the next [[Event.pause]] ends. When several are due together, any may go
 ///   first, except that an actor's own timers fire oldest first. Messages may come between those too, as what
-///   is one moment here can be two in [[run]]. Only if one handler set both timers is that more than can happen.
+///   is one moment here can be two in [[run]]. Where it can't, as when one handler set both timers, that is more
+///   than can happen.
 ///
 /// `rule` must hold after each step. It sees the actors and what callers have heard.
 ///
